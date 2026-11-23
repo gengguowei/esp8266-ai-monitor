@@ -20,7 +20,7 @@
     <Compile Include="../AIClockBridge/SystemProxy.cs" Link="SystemProxy.cs" />
     <Compile Include="../AIClockBridge/ResilientHttpClient.cs" Link="ResilientHttpClient.cs" />
     <Compile Include="../AIClockBridge/GrokUsage.cs" Link="GrokUsage.cs" />
-    <Compile Include="../AIClockBridge/ClaudeHooks.cs" Link="ClaudeHooks.cs" />
+    <Compile Include="../AIClockBridge/GeminiUsage.cs" Link="GeminiUsage.cs" />
     <Compile Include="../AIClockBridge/UsageFetcher.cs" Link="UsageFetcher.cs" />
     <Compile Include="../AIClockBridge/StatusService.cs" Link="StatusService.cs" />
     <Compile Include="../AIClockBridge/ChinaMarketCalendar.cs" Link="ChinaMarketCalendar.cs" />

@@ -3,11 +3,12 @@ using System.Text.Json;
 
 namespace AIClockBridge;
 
-// Working/idle comes from the JSONL session logs Grok Build and Codex CLI
-// already write to disk (under %USERPROFILE%):
-//   ~/.grok/sessions/**/*.jsonl     (Grok Build transcripts)
-//   ~/.codex/sessions/**/*.jsonl    (Codex CLI rollouts, incl. rate_limits)
-// The first slot's wire name is "grok". Firmware still accepts "claude".
+// Working/idle comes from session files already on disk:
+//   ~/.grok/sessions/**/*.jsonl
+//   ~/.codex/sessions/**/*.jsonl
+//   ~/.gemini/antigravity/brain/**/transcript.jsonl
+// Quota is filled in later by UsageFetcher. The Grok page's device slot
+// (sprite path, display mode) is still named "claude"; the status object is "grok".
 
 class ClaudeStatus
 {
@@ -36,10 +37,22 @@ class CodexStatus
     public bool NeedsInput;
 }
 
+class GeminiStatus
+{
+    public string Status = "offline";
+    public int TokensToday;
+    public double? PrimaryPct;
+    public int? PrimaryResetMin;
+    public double? WeeklyPct;
+    public int? WeeklyResetMin;
+    public bool NeedsInput;
+}
+
 class StatusSnapshot
 {
     public ClaudeStatus Claude = new();
     public CodexStatus Codex = new();
+    public GeminiStatus Gemini = new();
     public long Ts;
     public bool ScreenOn = true;
 
@@ -79,6 +92,15 @@ class StatusSnapshot
             WriteNullable(w, "weekly_reset_min", Codex.WeeklyResetMin);
             w.WriteBoolean("needs_input", Codex.NeedsInput);
             w.WriteEndObject();
+            w.WriteStartObject("gemini");
+            w.WriteString("status", Gemini.Status);
+            w.WriteNumber("tokens_today", Gemini.TokensToday);
+            WriteNullable(w, "primary_pct", Gemini.PrimaryPct);
+            WriteNullable(w, "primary_reset_min", Gemini.PrimaryResetMin);
+            WriteNullable(w, "weekly_pct", Gemini.WeeklyPct);
+            WriteNullable(w, "weekly_reset_min", Gemini.WeeklyResetMin);
+            w.WriteBoolean("needs_input", Gemini.NeedsInput);
+            w.WriteEndObject();
             w.WriteEndObject();
         }
         return ms.ToArray();
@@ -96,10 +118,11 @@ class StatusSnapshot
 
     StatusSnapshot() { }
 
-    public StatusSnapshot(ClaudeStatus claude, CodexStatus codex, long ts)
+    public StatusSnapshot(ClaudeStatus claude, CodexStatus codex, GeminiStatus gemini, long ts)
     {
         Claude = claude;
         Codex = codex;
+        Gemini = gemini ?? new GeminiStatus();
         Ts = ts;
     }
 
@@ -109,6 +132,7 @@ class StatusSnapshot
         {
             Claude = (ClaudeStatus)Claude.MemberwiseCloneOf(),
             Codex = (CodexStatus)Codex.MemberwiseCloneOf(),
+            Gemini = (GeminiStatus)Gemini.MemberwiseCloneOf(),
             Ts = Ts,
             ScreenOn = ScreenOn,
         };
@@ -132,14 +156,16 @@ sealed class StatusService
 {
     readonly string _claudeDir;
     readonly string _codexDir;
+    readonly string _geminiDir;
 
-    public StatusService(string claudeDir = null, string codexDir = null)
+    public StatusService(string claudeDir = null, string codexDir = null, string geminiDir = null)
     {
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var grokHome = Environment.GetEnvironmentVariable("GROK_HOME");
         _claudeDir = claudeDir ?? Path.Combine(string.IsNullOrWhiteSpace(grokHome)
             ? Path.Combine(profile, ".grok") : grokHome, "sessions");
         _codexDir = codexDir ?? Path.Combine(profile, ".codex", "sessions");
+        _geminiDir = geminiDir ?? Path.Combine(profile, ".gemini", "antigravity");
     }
 
     /// Real OAuth quota (5h/weekly windows) merged into snapshots when set;
@@ -155,7 +181,12 @@ sealed class StatusService
     // (a long tool run emits nothing between PreToolUse and PostToolUse),
     // "idle" for 60s (long enough to kill the mtime tail after Stop, short
     // enough that a session without hooks isn't stuck idle).
-    record AgentEvent(string State, double At);
+    // ToolReturned: the last event was PostToolUse. The turn may continue, but
+    // a finished tool must not keep the screen in "working" for the long TTL
+    // that covers a tool which has not returned yet.
+    // ToolRunning: PreToolUse, the tool has not returned.
+    // ToolReturned: PostToolUse. A bare prompt (UserPromptSubmit) is neither.
+    record AgentEvent(string State, double At, bool ToolReturned = false, bool ToolRunning = false);
 
     AgentEvent _claudeEvent;
     AgentEvent _codexEvent;
@@ -167,7 +198,9 @@ sealed class StatusService
     // event (the prompt got answered) or by TTL.
     double? _claudeNeedsInputAt;
     double? _codexNeedsInputAt;
-    const double WorkingEventTTL = 10 * 60;
+    const double WorkingEventTTL = 3 * 60; // tool still running, no PostToolUse yet
+    const double PostToolGrace = 20;       // tool already returned
+    const double PromptGrace = 45;         // prompt submitted, no tool call yet
     const double IdleEventTTL = 60;
     const double NeedsInputTTL = 5 * 60;
 
@@ -215,7 +248,9 @@ sealed class StatusService
                 _claudeSessions.TryGetValue(sessionId, out var previous);
                 var sessionState = attention ? previous.Event?.State ?? "idle"
                     : IdleEvents.Contains(ev) || ev == "StopFailure" ? "idle" : "working";
-                _claudeSessions[sessionId] = (new AgentEvent(sessionState, now), attention ? now : null);
+                var toolReturned = ev == "PostToolUse" || ev == "PostToolUseFailure";
+                var toolRunning = ev == "PreToolUse";
+                _claudeSessions[sessionId] = (new AgentEvent(sessionState, now, toolReturned, toolRunning), attention ? now : null);
                 return;
             }
             // Claude Notification: flash only for permission prompts, not for
@@ -239,7 +274,9 @@ sealed class StatusService
             if (WorkingEvents.Contains(ev)) state = "working";
             else if (IdleEvents.Contains(ev)) state = "idle";
             else return;
-            var e = new AgentEvent(state, now);
+            var e = new AgentEvent(state, now,
+                ev == "PostToolUse" || ev == "PostToolUseFailure",
+                ev == "PreToolUse");
             // any concrete lifecycle event means the prompt (if any) was answered
             if (agent == "claude") { _claudeEvent = e; _claudeNeedsInputAt = null; }
             else if (agent == "codex") { _codexEvent = e; _codexNeedsInputAt = null; }
@@ -263,6 +300,8 @@ sealed class StatusService
         if (string.Equals(ev, "StopFailure", StringComparison.OrdinalIgnoreCase)) return "StopFailure";
         if (string.Equals(ev, "PostToolUseFailure", StringComparison.OrdinalIgnoreCase)) return "PostToolUseFailure";
         if (string.Equals(ev, "ElicitationResult", StringComparison.OrdinalIgnoreCase)) return "ElicitationResult";
+        // Grok's prompt hook. Same moment as Claude's UserPromptSubmit.
+        if (string.Equals(ev, "beforeSubmitPrompt", StringComparison.OrdinalIgnoreCase)) return "UserPromptSubmit";
         return ev;
     }
 
@@ -272,10 +311,22 @@ sealed class StatusService
     static string OverrideStatus(string logStatus, AgentEvent ev, double now)
     {
         if (ev == null) return logStatus;
+        if (IsFreshWork(ev, now)) return "working";
         var age = now - ev.At;
-        if (ev.State == "working" && age < WorkingEventTTL) return "working";
         if (ev.State == "idle" && age < IdleEventTTL) return "idle";
         return logStatus;
+    }
+
+    /// A tool that has not returned may run for minutes with no further hook.
+    /// Once it has returned, only a short grace remains for the next step.
+    static bool IsFreshWork(AgentEvent ev, double now) =>
+        ev != null && IsFreshWork(ev.State, ev.At, ev.ToolReturned, ev.ToolRunning, now);
+
+    internal static bool IsFreshWork(string state, double at, bool toolReturned, bool toolRunning, double now)
+    {
+        if (state != "working") return false;
+        var limit = toolRunning ? WorkingEventTTL : toolReturned ? PostToolGrace : PromptGrace;
+        return now - at < limit;
     }
 
     const double WorkingThreshold = 20;        // log touched within this -> "working"
@@ -300,7 +351,7 @@ sealed class StatusService
             }
             else
             {
-                snap = new StatusSnapshot(ReadClaude(), ReadCodex(), (long)now);
+                snap = new StatusSnapshot(ReadClaude(), ReadCodex(), ReadGemini(), (long)now);
                 _cached = snap.Clone();
                 _cachedAt = now;
             }
@@ -327,6 +378,14 @@ sealed class StatusService
                     snap.Codex.WeeklyPct = xu.WeeklyPct;
                     snap.Codex.WeeklyResetMin = xu.WeeklyResetMin;
                 }
+                var gu = Usage.Gemini;
+                if (gu != null)
+                {
+                    snap.Gemini.PrimaryPct = gu.DesktopStale ? null : gu.PrimaryPct;
+                    snap.Gemini.PrimaryResetMin = gu.PrimaryResetMin;
+                    snap.Gemini.WeeklyPct = gu.DesktopStale ? null : gu.WeeklyPct;
+                    snap.Gemini.WeeklyResetMin = gu.WeeklyResetMin;
+                }
             }
             snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);
             snap.Codex.Status = OverrideStatus(snap.Codex.Status, _codexEvent, now);
@@ -346,7 +405,7 @@ sealed class StatusService
                 .Where(s => now - s.Event.At < IdleThreshold).ToArray();
             if (sessions.Length > 0)
             {
-                if (sessions.Any(s => s.Event.State == "working" && now - s.Event.At < WorkingEventTTL))
+                if (sessions.Any(s => IsFreshWork(s.Event, now)))
                     snap.Claude.Status = "working";
                 else snap.Claude.Status = "idle";
                 snap.Claude.NeedsInput |= sessions.Any(s => NeedsInput(s.Attention, now));
@@ -635,5 +694,36 @@ sealed class StatusService
         }
         latestRateLimitsDoc?.Dispose();
         return s;
+    }
+
+    // MARK: - Gemini (Antigravity transcripts)
+
+    GeminiStatus ReadGemini()
+    {
+        var now = Now();
+        double lastMtime = 0;
+        var brain = Path.Combine(_geminiDir, "brain");
+        if (Directory.Exists(brain))
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(brain, "transcript.jsonl", SearchOption.AllDirectories))
+                {
+                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
+                        .ToUnixTimeMilliseconds() / 1000.0;
+                    if (mtime > lastMtime) lastMtime = mtime;
+                }
+            }
+            catch
+            {
+                // a partial scan is enough for working/idle
+            }
+        }
+        return new GeminiStatus
+        {
+            TokensToday = 0,
+            NeedsInput = false,
+            Status = StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9),
+        };
     }
 }

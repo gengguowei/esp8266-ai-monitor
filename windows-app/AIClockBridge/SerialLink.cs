@@ -145,7 +145,6 @@ sealed class SerialLink : IDisposable
         // Auto mode rotates the UP page in while idle (firmware 0.4.20+), so
         // keep its data warm then too. Activate() still honours every gate.
         if (_deviceInfo is { Effective: "up" } or { Mode: "auto" }) _ = _upMonitor.Activate();
-        bool regularFrame = false;
 
         if (now - _lastStatusAt >= StatusInterval)
         {
@@ -153,24 +152,32 @@ sealed class SerialLink : IDisposable
             SendFrame("#STATUS ", _service.Snapshot().ToJson());
             SendFrame("#STOCK ", _stockMonitor.ToJson());
             SendFrame("#UP ", _upMonitor.ToJson());
-            regularFrame = true;
         }
-        if (_nameFrames != null) PumpNameFrames();
-        else if (!regularFrame) PumpUpFrames();
+        // The UP picture is what the user is waiting on. Name strips can resume
+        // after it; running both at once overflows the device's 2048-byte UART.
+        if (_upFrames != null) PumpUpFrames();
+        else if (_nameFrames != null) PumpNameFrames();
     }
 
     void PumpUpFrames()
     {
         if (_upFrames == null) return;
-        int sentBytes = 0;
-        while (_upFramesSent < _upFrames.Count)
+        // Same pace as the stock-name rows. A 1400-byte burst every tick was
+        // faster than the device drains its 2048-byte UART, so the picture
+        // transfer died and the screen stayed on "Waiting for bridge...".
+        int sentBytes = 0, sentRows = 0;
+        while (_upFramesSent < _upFrames.Count && sentRows < 2)
         {
             var line = _upFrames[_upFramesSent];
-            if (sentBytes + line.Length + 1 > UpScreenFrames.BurstBudget) break;
+            if (sentBytes > 0 && sentBytes + line.Length + 1 > 900) break;
             if (!SendLine(line)) { _upFrames = null; return; }
-            sentBytes += line.Length + 1; _upFramesSent++;
+            sentBytes += line.Length + 1;
+            _upFramesSent++;
+            sentRows++;
         }
-        if (_upFramesSent == _upFrames.Count) _upFrames = null;
+        if (_upFramesSent < _upFrames.Count) return;
+        Log.Write($"[serial] sent UP screen, {_upFrames.Count} frames");
+        _upFrames = null;
     }
 
     void HandleWantUp(string args)
@@ -179,7 +186,12 @@ sealed class SerialLink : IDisposable
         _lastUpRequestAt = DateTime.UtcNow;
         var frame = _upMonitor.Screen;
         if (!int.TryParse(args.Trim(), out var wanted) || wanted != frame.Revision)
-        { SendFrame("#UP ", _upMonitor.ToJson()); return; }
+        {
+            Log.Write($"[serial] UP metadata wanted={args.Trim()} have={frame.Revision}");
+            SendFrame("#UP ", _upMonitor.ToJson());
+            return;
+        }
+        Log.Write($"[serial] UP picture requested, rev {frame.Revision}");
         _upFrames = UpScreenFrames.Build(frame.Pixels, frame.Revision);
         _upFramesSent = 0;
     }
@@ -343,6 +355,16 @@ sealed class SerialLink : IDisposable
         }
     }
 
+    static bool IsDeviceIpv4(string ip)
+    {
+        if (string.IsNullOrEmpty(ip) || ip == "0.0.0.0") return false;
+        var parts = ip.Split('.');
+        if (parts.Length != 4) return false;
+        foreach (var part in parts)
+            if (!byte.TryParse(part, out _)) return false;
+        return true;
+    }
+
     void HandleLine(string line)
     {
         if (line.StartsWith("#WANTUP ", StringComparison.Ordinal))
@@ -372,7 +394,9 @@ sealed class SerialLink : IDisposable
             DeviceClient.DevicePollAt = _lastDeviceAt;
             // DHCP can move the clock while USB stays up. GIF upload and the
             // other device HTTP calls use this address, not the serial link.
-            if (info.Ip.Length > 0 && info.Ip != "0.0.0.0")
+            // Right after reboot the ESP8266 prints "(IP unset)" until WiFi
+            // joins. That is not an address and must not replace the saved host.
+            if (IsDeviceIpv4(info.Ip))
             {
                 DeviceClient.LastSeenIp = info.Ip;
                 var hostIp = DeviceClient.Host.Split(':')[0];

@@ -105,11 +105,14 @@ void handleUpRow(const char *args) {
 }
 
 void requestUpOverSerial() {
-  if (!wiredActive() || upRevision <= 0 || upCachedRev[upSlot(upPage)] == upRevision) return;
+  if (!wiredActive()) return;
+  if (upRevision > 0 && upCachedRev[upSlot(upPage)] == upRevision) return;
   unsigned long now = millis();
   if (lastUpRequestMs != 0 && now - lastUpRequestMs < 10000UL) return;
   lastUpRequestMs = now;
-  Serial.printf("#WANTUP %d\n", upRevision);
+  // 0 asks the bridge to send the #UP header again. Without that header the
+  // device never learns the revision and the page stays on the waiting text.
+  Serial.printf("#WANTUP %d\n", upRevision > 0 ? upRevision : 0);
 }
 
 void pollUp() {

@@ -26,7 +26,7 @@ sealed class MirrorControl : Control
     public bool FlashOn;
     public string Line1 = "5h -";
     public string Line2 = "Weekly -";
-    public bool ShowingClaude = true;
+    public string Corner = "grok";
     public bool DeviceOK;
     public bool StockMode;
     public bool UpMode;
@@ -113,12 +113,12 @@ sealed class MirrorControl : Control
         }
 
         // app logo, top-left inside the ring (firmware draws it at 14,18 @40px)
-        if (ShowingClaude)
+        if (Corner == "codex") g.DrawImage(CodexLogo, new Rectangle(14, 18, 40, 40));
+        else
         {
-            using var mark = new Font("Consolas", 28, FontStyle.Bold, GraphicsUnit.Pixel);
-            g.DrawString("GROK", mark, Brushes.White, 18, 20);
+            using var mark = new Font("Consolas", 22, FontStyle.Bold, GraphicsUnit.Pixel);
+            g.DrawString(Corner == "gemini" ? "GEMINI" : "GROK", mark, Brushes.White, 16, 22);
         }
-        else g.DrawImage(CodexLogo, new Rectangle(14, 18, 40, 40));
 
         // quota text
         using (var font = new Font("Consolas", 13, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -200,8 +200,8 @@ sealed class MirrorForm : Form
     int _upRevision = -1;
     readonly MirrorControl _mirror = new();
     readonly RadioButton[] _modeButtons;
-    static readonly string[] Modes = { "auto", "claude", "codex", "stock", "up" };
-    static readonly string[] ModeLabels = { "自动", "Grok", "Codex", "股票", "UP主" };
+    static readonly string[] Modes = { "auto", "claude", "codex", "gemini", "stock", "up" };
+    static readonly string[] ModeLabels = { "自动", "Grok", "Codex", "Gemini", "股票", "UP主" };
     readonly Label _statusLabel = new();
     readonly TrackBar _brightness = new() { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None };
     readonly Label _brightnessValue = new();
@@ -247,12 +247,11 @@ sealed class MirrorForm : Form
         Controls.Add(_mirror);
 
         _modeButtons = new RadioButton[Modes.Length];
-        // Five readable tags over two rows; do not squeeze Claude/Codex into
-        // 48px buttons or rely on clipping at high DPI.
+        // Two rows of three: 自动/Grok/Codex, then Gemini/股票/UP主.
         ClientSize = new Size(Px(316), Px(454));
         for (int i = 0; i < Modes.Length; i++)
         {
-            var segWidth = Px(288) / (i < 3 ? 3 : 2);
+            var segWidth = Px(288) / 3;
             var btn = new RadioButton
             {
                 Appearance = Appearance.Button,
@@ -261,7 +260,7 @@ sealed class MirrorForm : Form
                 Tag = Modes[i],
                 AutoSize = false,
             };
-            btn.SetBounds(Px(14) + (i < 3 ? i : i - 3) * segWidth, Px(306 + i / 3 * 30), segWidth, Px(28));
+            btn.SetBounds(Px(14) + (i % 3) * segWidth, Px(306 + i / 3 * 30), segWidth, Px(28));
             btn.CheckedChanged += ModeChanged;
             _modeButtons[i] = btn;
             Controls.Add(btn);
@@ -484,9 +483,9 @@ sealed class MirrorForm : Form
     /// Quota lines & ring exactly as the firmware computes them from /status.
     void ApplyScene(DeviceInfo info, string requested = null)
     {
-        var effective = requested is "claude" or "codex" or "stock" or "up"
+        var effective = requested is "claude" or "codex" or "gemini" or "stock" or "up"
             ? requested : info.Effective;
-        var showing = requested is "claude" or "codex" ? requested : info.Showing;
+        var showing = requested is "claude" or "codex" or "gemini" ? requested : info.Showing;
         _mirror.StockMode = effective == "stock";
         _mirror.UpMode = effective == "up";
         SetUpControls(_mirror.UpMode);
@@ -500,8 +499,23 @@ sealed class MirrorForm : Form
         }
         var snap = _latestSnapshot;
         if (snap == null) return;
-        _mirror.ShowingClaude = showing != "codex";
-        if (_mirror.ShowingClaude)
+        _mirror.Corner = showing == "codex" ? "codex" : showing == "gemini" ? "gemini" : "grok";
+        if (showing == "gemini")
+        {
+            _mirror.RingPct = snap.Gemini.PrimaryPct ?? snap.Gemini.WeeklyPct ?? 0;
+            if (!snap.Gemini.PrimaryPct.HasValue && snap.Gemini.WeeklyPct.HasValue)
+            {
+                _mirror.Line1 = "Weekly " + PctText(snap.Gemini.WeeklyPct);
+                _mirror.Line2 = "";
+            }
+            else
+            {
+                _mirror.Line1 = "5h " + PctText(snap.Gemini.PrimaryPct);
+                _mirror.Line2 = "Weekly " + PctText(snap.Gemini.WeeklyPct);
+            }
+            _mirror.NeedsInput = snap.Gemini.NeedsInput;
+        }
+        else if (_mirror.Corner == "grok")
         {
             var pct = snap.Claude.FiveHourPct ?? snap.Claude.SevenDayPct
                 ?? (snap.Claude.SessionWindowMin > 0
@@ -546,10 +560,10 @@ sealed class MirrorForm : Form
     void EnsureSprite(DeviceInfo info, string requested = null)
     {
         if (_mirror.StockMode || _mirror.UpMode) return;
-        var slot = (requested is "claude" or "codex" ? requested : info.Showing) == "codex"
-            ? "codex" : "claude";
-        var w = slot == "claude" ? info.ClaudeW : info.CodexW;
-        var h = slot == "claude" ? info.ClaudeH : info.CodexH;
+        var slot = requested is "claude" or "codex" or "gemini" ? requested : info.Showing;
+        if (slot is not ("claude" or "codex" or "gemini")) slot = "claude";
+        var w = slot == "codex" ? info.CodexW : slot == "gemini" ? info.GeminiW : info.ClaudeW;
+        var h = slot == "codex" ? info.CodexH : slot == "gemini" ? info.GeminiH : info.ClaudeH;
         if (_spriteCache.TryGetValue(slot, out var cached) && cached.Rev == info.SpriteRev)
         {
             _mirror.Frames = cached.Frames;

@@ -28,6 +28,8 @@ class DeviceInfo
     public bool CodexCustomSprite;
     public int ClaudeW = 111, ClaudeH = 120;
     public int CodexW = 120, CodexH = 120;
+    public int GeminiW = 120, GeminiH = 120;
+    public bool GeminiCustomSprite;
 }
 
 class DeviceException : Exception
@@ -141,6 +143,12 @@ static class DeviceClient
                 info.CodexCustomSprite = Bool(codex, "custom_sprite");
                 info.CodexW = Int(codex, "w", 120);
                 info.CodexH = Int(codex, "h", 120);
+            }
+            if (root.TryGetProperty("gemini", out var gemini))
+            {
+                info.GeminiCustomSprite = Bool(gemini, "custom_sprite");
+                info.GeminiW = Int(gemini, "w", 120);
+                info.GeminiH = Int(gemini, "h", 120);
             }
             return true;
         }

@@ -4,12 +4,13 @@ using System.Text.Json.Nodes;
 
 namespace AIClockBridge;
 
-// Quota for the two CLIs this bridge still follows, reusing credentials already
-// on disk. No extra login:
-//   Grok:  %USERPROFILE%\.grok\auth.json, then GET the CLI billing endpoint
-//          (one included-credit percentage, weekly or monthly)
-//   Codex: %USERPROFILE%\.codex\auth.json, then GET
-//          https://chatgpt.com/backend-api/wham/usage
+// Quota from credentials already on this machine. No extra login:
+//   Grok:    %USERPROFILE%\.grok\auth.json, then the CLI billing endpoint
+//            (one included-credit percentage, weekly or monthly)
+//   Codex:   %USERPROFILE%\.codex\auth.json, then
+//            https://chatgpt.com/backend-api/wham/usage
+//   Gemini:  Windows Credential Manager "gemini:antigravity", then
+//            Cloud Code retrieveUserQuotaSummary / retrieveUserQuota
 // Tokens never leave this machine except toward their own vendor's API.
 
 class ProviderUsage
@@ -56,11 +57,12 @@ sealed class UsageFetcher
     readonly object _lock = new();
     ProviderUsage _claude = new();
     ProviderUsage _codex = new();
+    ProviderUsage _gemini = new();
     System.Windows.Forms.Timer _timer;
     bool _fetching;
     readonly Gate _claudeGate = new();
     readonly Gate _codexGate = new();
-    DateTime _claudeApiOkAt = DateTime.MinValue;      // last good OAuth reading
+    readonly Gate _geminiGate = new();
     string _claudeAuthError;                          // see ClaudeAuthError
 
     // Three cadences, deliberately different.
@@ -127,10 +129,12 @@ sealed class UsageFetcher
     // until the first successful fetch (which Merge() then keeps rolling).
     const string ClaudeCacheKey = "usage_cache_grok";
     const string CodexCacheKey = "usage_cache_codex";
+    const string GeminiCacheKey = "usage_cache_gemini";
     static readonly double CacheMaxAgeSec = 24 * 3600;
 
     public ProviderUsage Claude { get { lock (_lock) return _claude; } }
     public ProviderUsage Codex { get { lock (_lock) return _codex; } }
+    public ProviderUsage Gemini { get { lock (_lock) return _gemini; } }
 
     /// The CLI OAuth credential failure that is keeping the live Claude source
     /// down, or null. Read off the raw network result, not the displayed
@@ -162,6 +166,8 @@ sealed class UsageFetcher
         if (c != null) _claude = c;
         var x = LoadCache(CodexCacheKey);
         if (x != null) _codex = x;
+        var g = LoadCache(GeminiCacheKey);
+        if (g != null) _gemini = g;
     }
 
     /// Pass null to tick at DesktopPollInterval (the default).
@@ -183,51 +189,48 @@ sealed class UsageFetcher
     /// </param>
     public void Refresh(bool userInitiated = false)
     {
-        bool doClaude, doCodex;
+        bool doClaude, doCodex, doGemini;
         lock (_lock)
         {
             if (_fetching) return;
-            // The gates now hold back only the network half; the desktop cache
-            // is re-read on every pass, so opening the tray menu or hitting
-            // "刷新" always picks up a new Desktop sample instead of being
-            // swallowed by the throttle.
             var now = DateTime.UtcNow;
             doClaude = _claudeGate.Due(now, userInitiated);
             doCodex = _codexGate.Due(now, userInitiated);
+            doGemini = _geminiGate.Due(now, userInitiated);
             _fetching = true;
         }
 
         Task.Run(async () =>
         {
             var api = doClaude ? await FetchGrok() : null;
-            if (doClaude && HasNumbers(api)) _claudeApiOkAt = DateTime.UtcNow;
             var claude = api;
             var codex = doCodex ? await FetchCodex() : null;
+            var gemini = doGemini ? await FetchGemini() : null;
 
-            if (claude == null && codex == null)
+            if (claude == null && codex == null && gemini == null)
             {
                 lock (_lock) _fetching = false;
-                return;   // desktop-only pass with no Desktop cache: nothing to do
+                return;
             }
 
-            ProviderUsage mergedClaude, mergedCodex;
+            ProviderUsage mergedClaude, mergedCodex, mergedGemini;
             lock (_lock)
             {
                 // Keep the last good numbers when a refresh only produced an
                 // error (network hiccup / 429) - stale quota beats no quota.
                 if (claude != null) _claude = Merge(_claude, claude);
                 if (codex != null) _codex = Merge(_codex, codex);
+                if (gemini != null) _gemini = Merge(_gemini, gemini);
                 if (HasNumbers(api)) _claudeAuthError = null;
                 else if (api is { AuthenticationError: true }) _claudeAuthError = api.Error;
                 mergedClaude = _claude;
                 mergedCodex = _codex;
+                mergedGemini = _gemini;
                 _fetching = false;
-                // Only a pass that actually touched the network may move a
-                // gate. A desktop-cache read must not push the next API fetch
-                // out, or the CLI fallback would starve.
                 var gateNow = DateTime.UtcNow;
                 if (doClaude) _claudeGate.Advance(gateNow, api);
                 if (doCodex) _codexGate.Advance(gateNow, codex);
+                if (doGemini) _geminiGate.Advance(gateNow, gemini);
             }
             // Only a successful response may advance the persisted cache age.
             // Re-saving merged stale data after an error made an old value look
@@ -235,10 +238,15 @@ sealed class UsageFetcher
             if (claude != null && claude.FetchedAt.HasValue && !claude.DesktopCache)
                 SaveCache(mergedClaude, ClaudeCacheKey);
             if (codex != null && codex.FetchedAt.HasValue) SaveCache(mergedCodex, CodexCacheKey);
+            if (gemini != null && gemini.FetchedAt.HasValue && !gemini.DesktopCache)
+                SaveCache(mergedGemini, GeminiCacheKey);
             if (api?.Error != null) Log.Write($"[usage] grok: {api.Error}");
             else if (api?.WeeklyPct != null)
                 Log.Write($"[usage] grok: {api.WeeklyPct:0.#}% {api.Period}");
             if (codex?.Error != null) Log.Write($"[usage] codex: {codex.Error}");
+            if (gemini?.Error != null) Log.Write($"[usage] gemini: {gemini.Error}");
+            else if (gemini != null && (gemini.PrimaryPct != null || gemini.WeeklyPct != null))
+                Log.Write($"[usage] gemini: 5h {gemini.PrimaryPct:0.#}% week {gemini.WeeklyPct:0.#}%");
             if (_ui != null) _ui.Post(_ => OnUpdate?.Invoke(), null);
             else OnUpdate?.Invoke();
         });
@@ -246,33 +254,6 @@ sealed class UsageFetcher
 
     internal static bool HasNumbers(ProviderUsage u) =>
         u != null && (u.PrimaryPct.HasValue || u.WeeklyPct.HasValue);
-
-    /// Picks the Claude reading for one pass.
-    ///
-    /// The OAuth endpoint outranks Claude Desktop's plan-usage-history.json when
-    /// it works, for two reasons: it is live rather than up to 15 minutes stale,
-    /// and it is the ONLY source that carries the 5h/weekly reset countdowns -
-    /// the cache holds percentages and nothing else, which is why the device
-    /// shows no reset timer while running off it. The cache remains the fallback
-    /// for machines with no CLI/plugin login, and it still wins over an API
-    /// error, because stale real numbers beat an error message.
-    ///
-    /// <param name="apiTrusted">
-    /// A good API reading landed within ApiTrustWindow. On the desktop-only
-    /// ticks between network passes this suppresses the cache entirely -
-    /// otherwise a live reading, reset times and all, would be demoted to an
-    /// older cache sample once a minute.
-    /// </param>
-    internal static ProviderUsage ChooseClaude(ProviderUsage api, ProviderUsage desktop,
-                                               bool didNetwork, bool apiTrusted)
-    {
-        if (didNetwork)
-        {
-            if (HasNumbers(api)) return api;
-            return desktop ?? api;
-        }
-        return apiTrusted ? null : desktop;
-    }
 
     // MARK: - last-good cache (Settings store under %APPDATA%)
 
@@ -356,19 +337,20 @@ sealed class UsageFetcher
         var usage = new ProviderUsage();
         var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grok", "auth.json");
         var auth = GrokUsage.ReadAuth(path, DateTimeOffset.UtcNow);
+        var refreshed = false;
+        if (auth.NeedsRefresh)
+        {
+            Log.Write("[usage] grok: access token expired, refreshing");
+            auth = await GrokUsage.Refresh(Http.Client, auth, path);
+            refreshed = auth.Error == null;
+        }
         if (auth.Error != null)
         {
             usage.Error = auth.Error;
             usage.AuthenticationError = auth.AuthenticationError;
             return usage;
         }
-        using var req = new HttpRequestMessage(HttpMethod.Get, GrokUsage.BillingUrl);
-        req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + auth.AccessToken);
-        req.Headers.TryAddWithoutValidation("X-XAI-Token-Auth", "xai-grok-cli");
-        if (!string.IsNullOrEmpty(auth.UserId))
-            req.Headers.TryAddWithoutValidation("x-userid", auth.UserId);
-        req.Headers.TryAddWithoutValidation("x-grok-client-version", GrokUsage.ClientVersion);
-        req.Headers.TryAddWithoutValidation("Accept", "application/json");
+        using var req = BillingRequest(auth);
 
         string body;
         int code;
@@ -385,6 +367,22 @@ sealed class UsageFetcher
             Http.ReportTransportFailure(ex.Message);
             usage.Error = "Grok 用量请求失败：" + ex.Message;
             return usage;
+        }
+        if ((code == 401 || code == 403) && GrokUsage.CanRefresh(auth) && !refreshed)
+        {
+            Log.Write("[usage] grok: billing rejected the access token, refreshing");
+            auth = await GrokUsage.Refresh(Http.Client, auth, path);
+            if (auth.Error != null)
+            {
+                usage.Error = auth.Error;
+                usage.AuthenticationError = auth.AuthenticationError;
+                return usage;
+            }
+            using var retryReq = BillingRequest(auth);
+            using var retry = await Http.Client.SendAsync(retryReq);
+            code = (int)retry.StatusCode;
+            body = await retry.Content.ReadAsStringAsync();
+            Http.ReportSuccess();
         }
         if (code == 401 || code == 403)
         {
@@ -406,6 +404,18 @@ sealed class UsageFetcher
         var parsed = GrokUsage.Parse(body, DateTimeOffset.UtcNow);
         parsed.RetryAfterSeconds = usage.RetryAfterSeconds;
         return parsed;
+
+        static HttpRequestMessage BillingRequest(GrokUsage.Credential credential)
+        {
+            var message = new HttpRequestMessage(HttpMethod.Get, GrokUsage.BillingUrl);
+            message.Headers.TryAddWithoutValidation("Authorization", "Bearer " + credential.AccessToken);
+            message.Headers.TryAddWithoutValidation("X-XAI-Token-Auth", "xai-grok-cli");
+            if (!string.IsNullOrEmpty(credential.UserId))
+                message.Headers.TryAddWithoutValidation("x-userid", credential.UserId);
+            message.Headers.TryAddWithoutValidation("x-grok-client-version", GrokUsage.ClientVersion);
+            message.Headers.TryAddWithoutValidation("Accept", "application/json");
+            return message;
+        }
     }
 
     static int? RetryAfterSeconds(HttpResponseMessage response)
@@ -415,6 +425,90 @@ sealed class UsageFetcher
             return Math.Max(0, (int)Math.Ceiling(delta.TotalSeconds));
         if (retry?.Date is DateTimeOffset date)
             return Math.Max(0, (int)Math.Ceiling((date - DateTimeOffset.UtcNow).TotalSeconds));
+        return null;
+    }
+
+    // MARK: - Gemini (Antigravity Cloud Code quota)
+
+    static async Task<ProviderUsage> FetchGemini()
+    {
+        var usage = new ProviderUsage();
+        var auth = GeminiUsage.ReadCredential();
+        if (auth.Error == null)
+            auth = await GeminiUsage.EnsureAccess(Http.Client, auth);
+        if (auth.Error != null)
+        {
+            usage.Error = auth.Error;
+            usage.AuthenticationError = auth.AuthenticationError;
+            return usage;
+        }
+
+        string project;
+        try
+        {
+            project = await GeminiUsage.LoadProject(Http.Client, auth.AccessToken);
+            Http.ReportSuccess();
+        }
+        catch (Exception ex)
+        {
+            Http.ReportTransportFailure(ex.Message);
+            project = GeminiUsage.FallbackProject;
+        }
+
+        var bodyJson = "{\"project\":" + JsonSerializer.Serialize(project) + "}";
+        GeminiUsage.HttpBody summary;
+        try
+        {
+            summary = await GeminiUsage.Post(Http.Client, auth.AccessToken, GeminiUsage.SummaryUrl, bodyJson);
+            Http.ReportSuccess();
+        }
+        catch (Exception ex)
+        {
+            Http.ReportTransportFailure(ex.Message);
+            usage.Error = "Gemini 用量请求失败：" + ex.Message;
+            return usage;
+        }
+        var rejected = QuotaHttpFailure(summary.Status);
+        if (rejected != null) return rejected;
+
+        var parsed = summary.Ok
+            ? GeminiUsage.ParseSummary(summary.Body, DateTimeOffset.UtcNow)
+            : new ProviderUsage { Error = "Gemini 用量请求失败：HTTP " + summary.Status };
+        if (HasNumbers(parsed)) return parsed;
+
+        GeminiUsage.HttpBody models;
+        try
+        {
+            models = await GeminiUsage.Post(Http.Client, auth.AccessToken, GeminiUsage.ModelsUrl, bodyJson);
+            Http.ReportSuccess();
+        }
+        catch (Exception ex)
+        {
+            Http.ReportTransportFailure(ex.Message);
+            usage.Error = parsed.Error ?? ("Gemini 用量请求失败：" + ex.Message);
+            return usage;
+        }
+        rejected = QuotaHttpFailure(models.Status);
+        if (rejected != null) return rejected;
+        if (!models.Ok)
+        {
+            usage.Error = parsed.Error ?? ("Gemini 用量请求失败：HTTP " + models.Status);
+            return usage;
+        }
+        var fromModels = GeminiUsage.ParseModels(models.Body, DateTimeOffset.UtcNow);
+        return HasNumbers(fromModels) ? fromModels : parsed;
+    }
+
+    static ProviderUsage QuotaHttpFailure(int status)
+    {
+        if (status == 429)
+            return new ProviderUsage { Error = "Gemini 用量接口限流", RateLimited = true };
+        if (status == 401 || status == 403)
+            return new ProviderUsage
+            {
+                Error = GeminiUsage.ExpiredMessage,
+                AuthenticationError = true,
+            };
         return null;
     }
 

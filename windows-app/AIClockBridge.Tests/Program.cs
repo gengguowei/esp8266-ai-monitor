@@ -1,6 +1,5 @@
 ﻿using System.Reflection;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using AIClockBridge;
 
 Log.ConsoleOnly = true;
@@ -29,47 +28,43 @@ Check(GrokUsage.Parse("not-json", now).WeeklyPct == null, "non-json billing body
 Check(GrokUsage.Parse("{\"config\":{}}", now).Error != null, "missing percent is an error");
 var zero = GrokUsage.Parse("{\"config\":{\"creditUsagePercent\":0,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\"}}}", now);
 Check(zero.WeeklyPct == 0, "a real zero percent is kept");
+var geminiSummary = GeminiUsage.ParseSummary(
+    "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":["
+    + "{\"bucketId\":\"gemini-5h\",\"window\":\"5h\",\"remainingFraction\":0.25,\"resetTime\":\"" + now.AddHours(2).ToString("o") + "\"},"
+    + "{\"bucketId\":\"gemini-weekly\",\"window\":\"weekly\",\"remainingFraction\":0.75,\"resetTime\":\"" + end + "\"}"
+    + "]}]}", now);
+Check(geminiSummary.PrimaryPct == 75 && geminiSummary.WeeklyPct == 25
+      && geminiSummary.PrimaryResetMin is >= 119 and <= 121, "gemini summary fills 5h and weekly");
+var geminiModels = GeminiUsage.ParseModels(
+    "{\"buckets\":["
+    + "{\"modelId\":\"gemini-3-flash\",\"remainingFraction\":0.5,\"resetTime\":\"" + now.AddHours(4).ToString("o") + "\"},"
+    + "{\"modelId\":\"claude-opus-5-5-high\",\"remainingFraction\":0,\"resetTime\":\"" + now.AddHours(1).ToString("o") + "\"}"
+    + "]}", now);
+Check(geminiModels.PrimaryPct == 50 && geminiModels.WeeklyPct == null, "gemini model buckets ignore other families");
+Check(GeminiUsage.ParseSummary("{\"groups\":[]}", now).Error != null, "summary without a gemini group is an error");
+var authDir = Directory.CreateTempSubdirectory("aiclock-grok-auth-").FullName;
+try
+{
+    var authPath = Path.Combine(authDir, "auth.json");
+    var past = now.AddHours(-1).ToString("o");
+    File.WriteAllText(authPath, "{\"https://auth.x.ai::client\":{\"key\":\"access\",\"refresh_token\":\"refresh\",\"oidc_client_id\":\"client\",\"oidc_issuer\":\"https://auth.x.ai\",\"expires_at\":\"" + past + "\"}}");
+    var refreshable = GrokUsage.ReadAuth(authPath, now);
+    Check(refreshable.Error == null && refreshable.NeedsRefresh && refreshable.ClientId == "client",
+        "expired access token with a refresh token is refreshed, not a new login");
+    File.WriteAllText(authPath, "{\"https://auth.x.ai::client\":{\"key\":\"access\",\"expires_at\":\"" + past + "\"}}");
+    Check(GrokUsage.ReadAuth(authPath, now).Error == GrokUsage.ExpiredMessage,
+        "expired access token without a refresh token asks for login");
+}
+finally { Directory.Delete(authDir, true); }
 var stale = new ProviderUsage
 {
     PrimaryPct = 50, WeeklyPct = 25, DesktopCache = true, FetchedAt = now.AddMinutes(-40),
 };
 Check(stale.DesktopStale, "a desktop-flagged reading older than the window is stale");
 
-var settings = JsonNode.Parse("""{"env":{"CUSTOM":"kept"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"existing"}]}]}}""")!.AsObject();
-ClaudeHooks.Merge(settings, "test-hook");
-var once = settings.ToJsonString();
-ClaudeHooks.Merge(settings, "test-hook");
-Check(settings.ToJsonString() == once, "hook installation idempotent");
-Check(settings["env"]["CUSTOM"].ToString() == "kept" && settings["hooks"]["Stop"].AsArray().Count == 2,
-    "existing settings/hooks preserved");
-
-// Startup script refresh, on throwaway files only.
-var hookDir = Directory.CreateTempSubdirectory("aiclock-hooks-").FullName;
-try
-{
-    var scriptPath = Path.Combine(hookDir, "claude-status-hook.ps1");
-    var settingsPath = Path.Combine(hookDir, "settings.json");
-    var registered = new JsonObject();
-    ClaudeHooks.Merge(registered, ClaudeHooks.Command(scriptPath));
-    File.WriteAllText(settingsPath, registered.ToJsonString());
-
-    Check(ClaudeHooks.RefreshScript(scriptPath, settingsPath) == null && !File.Exists(scriptPath),
-        "hook refresh never creates a script that was not installed");
-    File.WriteAllText(scriptPath, "old script");
-    Check(ClaudeHooks.RefreshScript(scriptPath, settingsPath)?.StartsWith("updated") == true
-          && File.ReadAllText(scriptPath) == ClaudeHooks.Script, "outdated registered script is rewritten");
-    Check(ClaudeHooks.RefreshScript(scriptPath, settingsPath) == null, "current script is left alone");
-    File.WriteAllText(scriptPath, "old script");
-    File.WriteAllText(settingsPath, """{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}}""");
-    Check(ClaudeHooks.RefreshScript(scriptPath, settingsPath) == null
-          && File.ReadAllText(scriptPath) == "old script", "unregistered script is not touched");
-    Check(Directory.GetFiles(hookDir, "*.tmp").Length == 0, "hook refresh leaves no temp files");
-}
-finally { Directory.Delete(hookDir, true); }
-
 // No user log/config/network access: use absent test paths and skip auto-refresh.
 var absent = Path.Combine(Path.GetTempPath(), "aiclock-test-" + Guid.NewGuid());
-var service = new StatusService(absent, absent);
+var service = new StatusService(absent, absent, absent);
 service.RecordEvent("claude", "SessionStart", sessionId: "a");
 Check(service.Snapshot().Claude.Status == "idle", "desktop session idle without logs");
 service.RecordEvent("claude", "UserPromptSubmit", sessionId: "a");
@@ -89,13 +84,22 @@ service.RecordEvent("claude", "SessionEnd", sessionId: "b");
 Check(service.Snapshot().Claude.Status == "offline", "all sessions ended");
 service.RecordEvent("codex", "PreToolUse");
 Check(service.Snapshot().Codex.Status == "working", "legacy hooks remain supported");
+var workNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+Check(StatusService.IsFreshWork("working", workNow, true, false, workNow + 5),
+    "a tool that just returned is still working");
+Check(!StatusService.IsFreshWork("working", workNow, true, false, workNow + 30),
+    "a returned tool does not stay working");
+Check(!StatusService.IsFreshWork("working", workNow, false, false, workNow + 60),
+    "a prompt with no tool call does not stay working");
+Check(StatusService.IsFreshWork("working", workNow, false, true, workNow + 120),
+    "a tool that has not returned stays working");
 
 // A completed transcript corrects a lost Stop, even if metadata touches the file.
 var transcriptDir = Path.Combine(Path.GetTempPath(), "aiclock-status-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(transcriptDir);
 try
 {
-    var completed = new StatusService(transcriptDir, absent);
+    var completed = new StatusService(transcriptDir, absent, absent);
     completed.RecordEvent("claude", "PreToolUse", sessionId: "completed");
     Thread.Sleep(10);
     var record = JsonSerializer.Serialize(new { type = "assistant", sessionId = "completed",
@@ -214,43 +218,23 @@ Check(StockNameFrames.Build(null, 1, NameW, NameH).Count == 0
       && StockNameFrames.Build(new byte[] { 0 }, 1, NameW, NameH).Count == 0,
     "no strips rendered means nothing to send");
 
-// Claude source precedence: the OAuth endpoint outranks the Desktop cache when
-// it works (live, and the only source with reset countdowns), but must never
-// turn a usable cached reading into an error message.
-ProviderUsage Api(double? pct, string err = null) =>
-    new() { PrimaryPct = pct, WeeklyPct = pct, Error = err, FetchedAt = now };
-ProviderUsage Cache(double? pct) =>
-    new() { PrimaryPct = pct, WeeklyPct = pct, DesktopCache = true, FetchedAt = now };
-
-var live = Api(70);
-var cached = Cache(50);
-var apiErr = Api(null, "Claude 用量请求失败：boom");
-
-Check(ReferenceEquals(UsageFetcher.ChooseClaude(live, cached, didNetwork: true, apiTrusted: false), live),
-    "a working OAuth read outranks the desktop cache");
-Check(ReferenceEquals(UsageFetcher.ChooseClaude(apiErr, cached, didNetwork: true, apiTrusted: false), cached),
-    "a failed OAuth read falls back to the cache, not to an error");
-Check(ReferenceEquals(UsageFetcher.ChooseClaude(apiErr, null, didNetwork: true, apiTrusted: false), apiErr),
-    "with no cache the API error is what gets shown");
-Check(UsageFetcher.ChooseClaude(null, cached, didNetwork: false, apiTrusted: true) == null,
-    "a desktop-only tick must not demote a still-trusted live reading");
-Check(ReferenceEquals(UsageFetcher.ChooseClaude(null, cached, didNetwork: false, apiTrusted: false), cached),
-    "once the API goes quiet the cache takes over again");
-Check(UsageFetcher.ChooseClaude(null, null, didNetwork: false, apiTrusted: false) == null,
-    "no sources at all yields nothing");
+var live = new ProviderUsage { PrimaryPct = 70, WeeklyPct = 70, FetchedAt = now };
+var apiErr = new ProviderUsage { Error = "用量请求失败" };
 Check(UsageFetcher.HasNumbers(live) && !UsageFetcher.HasNumbers(apiErr)
       && !UsageFetcher.HasNumbers(null), "a reading counts only when it carries a percentage");
 
 // Credential notice: only while the user is actually left without a quota.
-const string authErr = "Claude refresh token 已过期，请运行 claude auth login";
+const string authErr = "Grok 登录已过期，请运行 grok login";
+var freshCache = new ProviderUsage { PrimaryPct = 50, WeeklyPct = 50, DesktopCache = true, FetchedAt = now };
 var staleCache = new ProviderUsage { PrimaryPct = 50, DesktopCache = true, FetchedAt = now.AddHours(-2) };
+var bareError = new ProviderUsage { Error = authErr };
 Check(!UsageFetcher.ClaudeAuthNoticeDue(null, apiErr, now, null), "no auth error, no notice");
-Check(!UsageFetcher.ClaudeAuthNoticeDue(authErr, cached, now, null),
-    "a fresh Desktop cache still covers the quota, so a dead CLI login is not nagged");
+Check(!UsageFetcher.ClaudeAuthNoticeDue(authErr, freshCache, now, null),
+    "a fresh cached reading still covers the quota, so a dead login is not nagged");
 Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, null),
-    "dead login plus stale Desktop cache notifies");
-Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, Api(null, authErr), now, null),
-    "dead login with no Desktop cache at all notifies");
+    "dead login plus stale cache notifies");
+Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, bareError, now, null),
+    "dead login with no cached percentage notifies");
 Check(!UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, now.AddHours(-23)),
     "notice is not repeated within a day");
 Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, now.AddHours(-24)),
@@ -293,14 +277,6 @@ var plainLimit = NewGate();
 GateAdvance(plainLimit, t0, new ProviderUsage { RateLimited = true });
 Check(GateNextAllowed(plainLimit) == t0 + Span("RateLimitBackoff"),
     "a 429 with no Retry-After still backs off by the default");
-
-// A Claude 429 masked by the Desktop cache must still throttle: Advance is fed
-// the raw API result, never the cache reading that replaced it on screen.
-var masked = UsageFetcher.ChooseClaude(
-    new ProviderUsage { RateLimited = true, Error = "429" }, cached,
-    didNetwork: true, apiTrusted: false);
-Check(masked is { RateLimited: false },
-    "the cache stand-in carries no rate-limit flag, so the raw result is what the gate needs");
 
 // A-share trading days: the bridge owns the holiday table; the firmware owns
 // the intraday windows. Dates from the 2026 SSE/SZSE closure notice.

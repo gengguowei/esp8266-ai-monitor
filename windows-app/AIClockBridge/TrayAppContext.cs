@@ -24,6 +24,7 @@ sealed class TrayAppContext : ApplicationContext
 
     readonly ToolStripMenuItem _claudeUsageItem = new("Grok …") { Enabled = false };
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
+    readonly ToolStripMenuItem _geminiUsageItem = new("Gemini …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
     /// The device reports its IP/SSID/bridge host in every #DEVICE reply, but
     /// none of it was ever surfaced - so "the CJK stock names never appear" had
@@ -114,15 +115,7 @@ sealed class TrayAppContext : ApplicationContext
     {
         _menu.Items.Add(_claudeUsageItem);
         _menu.Items.Add(_codexUsageItem);
-        _menu.Items.Add(MakeItem("启用 Grok 状态同步", (_, _) =>
-        {
-            try
-            {
-                var path = ClaudeHooks.Install();
-                MessageBox.Show($"已配置状态 Hooks，请重新打开 Grok 会话。\n设置：{path}\n原有设置已保留；已有文件会生成备份。", "Grok 状态同步");
-            }
-            catch (Exception ex) { MessageBox.Show(ex.Message, "配置失败"); }
-        }));
+        _menu.Items.Add(_geminiUsageItem);
         _menu.Items.Add(new ToolStripSeparator());
 
         _menu.Items.Add(_deviceInfoItem);
@@ -134,8 +127,8 @@ sealed class TrayAppContext : ApplicationContext
         var displayMenu = new ToolStripMenuItem("屏幕显示");
         foreach (var (title, mode) in new[]
         {
-            ("自动（开盘看股票，空闲轮换 Grok/Codex/UP主）", "auto"), ("固定 Grok", "claude"),
-            ("固定 Codex", "codex"), ("股票行情", "stock"),
+            ("自动（开盘看股票，空闲轮换 Grok/Codex/Gemini/UP主）", "auto"), ("固定 Grok", "claude"),
+            ("固定 Codex", "codex"), ("固定 Gemini", "gemini"), ("股票行情", "stock"),
             ("UP主", "up"),
         })
         {
@@ -200,7 +193,7 @@ sealed class TrayAppContext : ApplicationContext
         _menu.Items.Add(MakeItem("更换桌宠动画…（petdex）", (_, _) => OpenPetPicker()));
 
         var resetMenu = new ToolStripMenuItem("恢复默认动画");
-        foreach (var (title, slot) in new[] { ("Grok 恢复默认", "claude"), ("Codex 恢复默认", "codex") })
+        foreach (var (title, slot) in new[] { ("Grok 恢复默认", "claude"), ("Codex 恢复默认", "codex"), ("Gemini 恢复默认", "gemini") })
         {
             var item = new ToolStripMenuItem(title);
             item.Click += async (_, _) => await ResetSprite(slot);
@@ -362,6 +355,7 @@ sealed class TrayAppContext : ApplicationContext
         var grok = _usage.Claude;
         _claudeUsageItem.Text = UsageLine("Grok", grok, grok.Period == "month" ? "月" : "周");
         _codexUsageItem.Text = UsageLine("Codex", _usage.Codex, "周");
+        _geminiUsageItem.Text = UsageLine("Gemini", _usage.Gemini, "周");
     }
 
     static string UsageLine(string name, ProviderUsage u, string weeklyLabel)
@@ -388,7 +382,7 @@ sealed class TrayAppContext : ApplicationContext
         if (u.DesktopCache)
         {
             result += $"　（桌面缓存 · {u.FetchedAt?.ToLocalTime():MM-dd HH:mm}"
-                + (u.DesktopStale ? " · 已过期，点一下 Claude 托盘图标可恢复）" : "）");
+                + (u.DesktopStale ? " · 已过期）" : "）");
             // On a cache reading the error explains why the live source is
             // unavailable - the whole reason this line is not "凭据实时".
             return u.Error == null ? result : result + $"　（{u.Error}）";
@@ -439,10 +433,13 @@ sealed class TrayAppContext : ApplicationContext
         {
             info.ClaudeCustomSprite ? "C:自定义" : "C:默认",
             info.CodexCustomSprite ? "X:自定义" : "X:默认",
+            info.GeminiCustomSprite ? "G:自定义" : "G:默认",
         };
         var showing = info.Effective == "stock" ? "股票"
             : info.Effective == "up" ? "UP主"
-            : (info.Showing == "claude" ? "Grok" : "Codex");
+            : info.Showing == "codex" ? "Codex"
+            : info.Showing == "gemini" ? "Gemini"
+            : "Grok";
         _deviceInfoItem.Text =
             $"设备：{info.Transport} · 正在显示 {showing} · {string.Join(" ", sprites)}";
         ShowDeviceNetState(info);

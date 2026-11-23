@@ -47,7 +47,7 @@ sealed class PetPickerForm : Form
         _listBox.SelectedIndexChanged += (_, _) => PreviewSelectionChanged();
 
         _targetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-        _targetCombo.Items.AddRange(new object[] { "Grok 角色", "Codex 角色" });
+        _targetCombo.Items.AddRange(new object[] { "Grok 角色", "Codex 角色", "Gemini 角色" });
         _targetCombo.SelectedIndex = 0;
         _targetCombo.SelectedIndexChanged += (_, _) => PreviewSelectionChanged();
 
@@ -144,8 +144,12 @@ sealed class PetPickerForm : Form
         PetdexService.States[Math.Max(0, _stateCombo.SelectedIndex)];
 
     /// Device slot pixel sizes must match the firmware's sprite constants.
-    (string Slot, int W, int H) SlotSize =>
-        _targetCombo.SelectedIndex == 0 ? ("claude", 111, 120) : ("codex", 120, 120);
+    (string Slot, int W, int H) SlotSize => _targetCombo.SelectedIndex switch
+    {
+        1 => ("codex", 120, 120),
+        2 => ("gemini", 120, 120),
+        _ => ("claude", 111, 120),
+    };
 
     async void PreviewSelectionChanged()
     {
@@ -217,7 +221,7 @@ sealed class PetPickerForm : Form
         {
             await DeviceClient.UploadGif(gif, s.Slot);
             _statusLabel.Text =
-                $"✅ 已应用：{pet.DisplayName} 现在是 {(s.Slot == "claude" ? "Grok" : "Codex")} 的桌宠";
+                $"✅ 已应用：{pet.DisplayName} 现在是 {(s.Slot == "codex" ? "Codex" : s.Slot == "gemini" ? "Gemini" : "Grok")} 的桌宠";
         }
         catch (Exception e)
         {

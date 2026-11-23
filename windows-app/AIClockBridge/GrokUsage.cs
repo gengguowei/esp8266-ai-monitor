@@ -1,4 +1,6 @@
+using System.Net.Http;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AIClockBridge;
 
@@ -18,6 +20,13 @@ static class GrokUsage
     {
         public string AccessToken;
         public string UserId;
+        public string RefreshToken;
+        public string ClientId;
+        public string Issuer;
+        public string PrincipalType;
+        public string PrincipalId;
+        public string EntryName;
+        public bool NeedsRefresh;
         public string Error;
         public bool AuthenticationError;
     }
@@ -41,15 +50,29 @@ static class GrokUsage
                 if (entry.Value.ValueKind != JsonValueKind.Object) continue;
                 var token = Str(entry.Value, "key");
                 if (string.IsNullOrEmpty(token)) continue;
+                result.EntryName = entry.Name;
+                result.AccessToken = token;
+                result.UserId = Str(entry.Value, "user_id") ?? "";
+                result.RefreshToken = Str(entry.Value, "refresh_token");
+                result.ClientId = Str(entry.Value, "oidc_client_id");
+                result.Issuer = Str(entry.Value, "oidc_issuer");
+                result.PrincipalType = Str(entry.Value, "principal_type");
+                result.PrincipalId = Str(entry.Value, "principal_id");
                 var expires = When(entry.Value, "expires_at");
-                if (expires.HasValue && expires.Value <= now)
+                var expired = expires.HasValue && expires.Value <= now;
+                if (expired && CanRefresh(result))
+                {
+                    // The access token lasts about six hours. The refresh token
+                    // is what `grok` itself exchanges; a browser login is only
+                    // required when that exchange is rejected.
+                    result.NeedsRefresh = true;
+                    return result;
+                }
+                if (expired)
                 {
                     result.Error = ExpiredMessage;
                     result.AuthenticationError = true;
-                    return result;
                 }
-                result.AccessToken = token;
-                result.UserId = Str(entry.Value, "user_id") ?? "";
                 return result;
             }
         }
@@ -63,6 +86,118 @@ static class GrokUsage
         result.Error = MissingMessage;
         result.AuthenticationError = true;
         return result;
+    }
+
+    public static bool CanRefresh(Credential auth) =>
+        auth != null
+        && !string.IsNullOrEmpty(auth.RefreshToken)
+        && !string.IsNullOrEmpty(auth.ClientId)
+        && !string.IsNullOrEmpty(auth.Issuer);
+
+    /// Exchanges the refresh token and writes the new access token back to auth.json.
+    /// A rejected refresh token is the only case that asks the user to log in again.
+    public static async Task<Credential> Refresh(HttpClient http, Credential current, string path)
+    {
+        var result = new Credential();
+        if (!CanRefresh(current))
+        {
+            result.Error = ExpiredMessage;
+            result.AuthenticationError = true;
+            return result;
+        }
+        var endpoint = current.Issuer.TrimEnd('/') + "/oauth2/token";
+        try
+        {
+            using var discovery = await http.GetAsync(current.Issuer.TrimEnd('/') + "/.well-known/openid-configuration");
+            if (discovery.IsSuccessStatusCode)
+            {
+                using var meta = JsonDocument.Parse(await discovery.Content.ReadAsStringAsync());
+                var advertised = Str(meta.RootElement, "token_endpoint");
+                if (!string.IsNullOrEmpty(advertised)) endpoint = advertised;
+            }
+        }
+        catch
+        {
+            // The well-known document is an optimization. The token URL above is the one auth.x.ai publishes.
+        }
+
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token",
+            ["refresh_token"] = current.RefreshToken,
+            ["client_id"] = current.ClientId,
+        };
+        if (!string.IsNullOrEmpty(current.PrincipalType)) form["principal_type"] = current.PrincipalType;
+        if (!string.IsNullOrEmpty(current.PrincipalId)) form["principal_id"] = current.PrincipalId;
+
+        string body;
+        int code;
+        try
+        {
+            using var resp = await http.PostAsync(endpoint, new FormUrlEncodedContent(form));
+            code = (int)resp.StatusCode;
+            body = await resp.Content.ReadAsStringAsync();
+        }
+        catch (Exception ex)
+        {
+            result.Error = "Grok 登录刷新失败：" + ex.Message;
+            return result;
+        }
+        if (code < 200 || code >= 300)
+        {
+            var rejected = false;
+            try
+            {
+                using var err = JsonDocument.Parse(body);
+                var oauth = Str(err.RootElement, "error");
+                rejected = oauth == "invalid_grant" || oauth == "invalid_client";
+            }
+            catch { /* non-JSON error page */ }
+            result.Error = rejected ? ExpiredMessage : "Grok 登录刷新失败：HTTP " + code;
+            result.AuthenticationError = rejected;
+            return result;
+        }
+
+        using var tokens = JsonDocument.Parse(body);
+        var access = Str(tokens.RootElement, "access_token");
+        if (string.IsNullOrEmpty(access))
+        {
+            result.Error = ExpiredMessage;
+            result.AuthenticationError = true;
+            return result;
+        }
+        var refresh = Str(tokens.RootElement, "refresh_token") ?? current.RefreshToken;
+        var expiresIn = 3600;
+        if (tokens.RootElement.TryGetProperty("expires_in", out var seconds)
+            && seconds.ValueKind == JsonValueKind.Number
+            && seconds.TryGetInt32(out var parsed) && parsed > 0)
+            expiresIn = parsed;
+        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn);
+        WriteTokens(path, current.EntryName, access, refresh, expiresAt);
+
+        result.AccessToken = access;
+        result.UserId = current.UserId;
+        result.RefreshToken = refresh;
+        result.ClientId = current.ClientId;
+        result.Issuer = current.Issuer;
+        result.PrincipalType = current.PrincipalType;
+        result.PrincipalId = current.PrincipalId;
+        result.EntryName = current.EntryName;
+        return result;
+    }
+
+    public static void WriteTokens(string path, string entryName, string accessToken, string refreshToken, DateTimeOffset expiresAt)
+    {
+        var root = JsonNode.Parse(File.ReadAllText(path)) as JsonObject
+            ?? throw new InvalidDataException("auth.json 不是对象");
+        if (root[entryName] is not JsonObject entry)
+            throw new InvalidDataException("auth.json 缺少登录条目");
+        entry["key"] = accessToken;
+        entry["refresh_token"] = refreshToken;
+        entry["expires_at"] = expiresAt.UtcDateTime.ToString("o");
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(temp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(temp, path, true);
     }
 
     /// Maps a billing body onto the weekly slot of ProviderUsage. PrimaryPct

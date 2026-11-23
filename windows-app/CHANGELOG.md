@@ -6,6 +6,36 @@ Windows 桥接的版本线**独立于固件**。固件版本见 `firmware/includ
 版本号写在 `AIClockBridge/AIClockBridge.csproj` 的 `<Version>`，
 `build-release.ps1` 读它来命名 `dist\AIClockBridge-<版本>-Windows-x64\`。
 
+## 0.5.23
+
+- 增加 Gemini 页。额度读 Antigravity 登录，空闲时和 Grok、Codex 一起轮换。默认桌宠是迈步的圆身子，左上角仍是四角星。需配合固件 0.4.26。
+- 去掉 Claude Code 的状态 hook 安装。Grok 的干活状态只看本机会话文件。
+- Bilibili 页不再停在 Waiting for bridge。USB 上的画面改成每次只送两行，避免撑满设备串口缓冲；股票名称传送让路给这张图。需配合固件 0.4.25。
+
+## 0.5.22
+
+- Codex 的状态 hook 改为上报 `codex`。之前脚本把 `agent` 写死成 `grok`，用 Codex 时屏幕会显示 Grok 在 working。
+
+## 0.5.21
+
+- 去掉右键「启用 Grok 状态同步」。Grok 的干活状态改看本机会话文件，不再靠写进 Claude 配置的 hook。
+- 仅有提问、还没调用工具时，working 只保留 45 秒；工具已返回只保留 20 秒；工具尚未返回最多 3 分钟。
+
+## 0.5.20
+
+- **Grok 的 working 在工具返回后结束。** `PostToolUse` 只再保留 20 秒，等下一步或 `Stop`。还没返回的工具调用仍保留 10 分钟，避免长命令中途被看成空闲。
+
+## 0.5.19
+
+- **Grok 访问令牌过期后自动换票。** 约 6 小时的 access token 到期、刷新令牌还在时，向 `auth.x.ai` 换新令牌并写回 `auth.json`。只有刷新被拒绝才提示重新 `grok login`。
+- 自动模式仍是原规则：开盘时段 Grok 或 Codex 在工作时优先显示对应助手，都不工作时显示股票。需配合固件 0.4.24。
+
+## 0.5.18
+
+- **Claude 状态槽改为 Grok Build。** 额度读 `%USERPROFILE%\.grok\auth.json`，请求 CLI 自己的计费接口；只有一根包含额度，周或月。干活状态看 `~\.grok\sessions`，hook 事件名大小写都能认。托盘、镜像和设备页的名称改为 Grok。需配合固件 0.4.22。
+- 设备 HTTP 不再走系统代理。USB 握手上报的 IP 若和已保存地址不同，会改写设备地址，避免桌宠上传打到旧 IP。
+- 固件 0.4.22：单列额度清屏不再擦掉方形进度环；Grok 页标志加大。
+
 ## 0.5.17
 
 - **启动时自动升级 Claude 状态 hook 脚本。** 以前只有点右键「启用 Claude 桌面状态同步」才会重写 `%APPDATA%\AIClockBridge\claude-status-hook.ps1`，升级桥接后旧脚本会一直沿用（11-02 发现 10-30 的脚本仍缺 `idle_prompt`）。现在启动时，若脚本存在、内容与本版不同、且 `settings.json` 仍注册着它，就静默重写，日志记 `[hooks]`。不新建脚本，不改 `settings.json`，也不生成备份；写入失败下次启动再试。

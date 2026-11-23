@@ -1,4 +1,4 @@
-// ESP8266 WiFi clock: shows live Grok Build / Codex CLI working status and
+// ESP8266 WiFi clock: shows live Grok, Codex, and Gemini working status and
 // usage quota, polled from the desktop bridge.
 //
 // Display: 240x240 SPI ST7789 (TFT_eSPI). Pin mapping is set via build_flags
@@ -19,6 +19,8 @@
 #include "img/claude_sprite.h"
 #include "img/codex_sprite.h"
 #include "img/codex_logo.h"
+#include "img/gemini_sprite.h"
+#include "img/gemini_logo.h"
 
 TFT_eSPI tft = TFT_eSPI();
 ESP8266WebServer webServer(80);
@@ -36,11 +38,14 @@ ESP8266WebServer webServer(80);
 // compiled-in defaults and custom uploads share one draw path.
 const char *CLAUDE_SPRITE_FILE = "/c.bin";
 const char *CODEX_SPRITE_FILE = "/x.bin";
+const char *GEMINI_SPRITE_FILE = "/g.bin";
 const char *CLAUDE_GIF_FILE = "/c.gif"; // raw upload, decoded then removed
 const char *CODEX_GIF_FILE = "/x.gif";
+const char *GEMINI_GIF_FILE = "/g.gif";
 const int MAX_CUSTOM_FRAMES = 8;
 const size_t CLAUDE_FRAME_BYTES = (size_t)CLAUDE_SPRITE_W * CLAUDE_SPRITE_H * 2;
 const size_t CODEX_FRAME_BYTES = (size_t)CODEX_SPRITE_W * CODEX_SPRITE_H * 2;
+const size_t GEMINI_FRAME_BYTES = (size_t)GEMINI_SPRITE_W * GEMINI_SPRITE_H * 2;
 
 // We never hold a whole sprite frame in RAM. Decoding a GIF needs ~24KB of
 // heap for AnimatedGIF's own buffers, which wouldn't fit alongside a static
@@ -54,6 +59,8 @@ bool claudeCustom = false;
 int claudeCustomFrames = 0;
 bool codexCustom = false;
 int codexCustomFrames = 0;
+bool geminiCustom = false;
+int geminiCustomFrames = 0;
 uint32_t spriteRev = 0; // bumped on upload/reset so the Mac mirror re-fetches
 
 const int SCREEN_CX = 120, SCREEN_CY = 120;
@@ -72,7 +79,7 @@ const unsigned long WORK_DEBOUNCE_MS = 8000;
 // needs-input prompt still overrides this.
 const unsigned long MIN_HOLD_MS = 3000;
 
-enum ActiveApp { APP_CLAUDE, APP_CODEX };
+enum ActiveApp { APP_CLAUDE, APP_CODEX, APP_GEMINI };
 ActiveApp currentApp = APP_CLAUDE;
 unsigned long lastSwitchMs = 0;
 unsigned long bridgeEpoch = 0;     // /status ts, Unix seconds from the host
@@ -82,14 +89,14 @@ unsigned long bridgeEpochAtMs = 0; // millis() when that timestamp arrived
 // bridge that never sends it) falls back to the plain weekday rule.
 int tradingDayFlag = -1;            // -1 unknown, 0 closed, 1 trading
 unsigned long tradingDayIndex = 0;  // Beijing days since the Unix epoch
-// Auto mode's idle rotation is Claude -> Codex -> UP -> Claude. While on the
-// UP slot currentApp stays where it was and effectiveMode() returns MODE_UP.
+// Auto mode's idle rotation is Grok -> Codex -> Gemini -> UP -> Grok. While on
+// the UP slot currentApp stays where it was and effectiveMode() returns MODE_UP.
 bool upTurn = false;
 
 // Display override, settable from the desktop app via POST /api/display or USB:
 // auto = follow working status, claude/codex = pin that app on screen,
 // stock/up = show bridge-rendered information instead of the pet.
-enum DisplayMode { MODE_AUTO, MODE_CLAUDE, MODE_CODEX, MODE_STOCK, MODE_UP };
+enum DisplayMode { MODE_AUTO, MODE_CLAUDE, MODE_CODEX, MODE_GEMINI, MODE_STOCK, MODE_UP };
 DisplayMode displayMode = MODE_AUTO;
 DisplayMode lastEffectiveMode = MODE_AUTO;
 
@@ -134,6 +141,7 @@ void requestNamesOverSerial(int rev); // ditto
 
 int claudeFrame = 0;
 int codexFrame = 0;
+int geminiFrame = 0;
 unsigned long lastAnimMs = 0;
 
 bool flashOn = true;
@@ -166,8 +174,20 @@ struct CodexStatus {
   bool needsInput = false;
 };
 
+// Same two windows as Codex: 5h in primary_*, weekly in weekly_*.
+struct GeminiStatus {
+  String status = "unknown";
+  long tokensToday = 0;
+  float primaryPct = -1;
+  int primaryResetMin = -1;
+  float weeklyPct = -1;
+  int weeklyResetMin = -1;
+  bool needsInput = false;
+};
+
 ClaudeStatus claudeStatus;
 CodexStatus codexStatus;
+GeminiStatus geminiStatus;
 
 unsigned long lastPollMs = 0;
 unsigned long lastSuccessMs = 0;
@@ -261,12 +281,28 @@ void loadCustomSpriteState() {
     if (f) f.close();
   }
 
-  Serial.printf("[sprite] claude custom=%d frames=%d | codex custom=%d frames=%d\n", claudeCustom,
-                claudeCustomFrames, codexCustom, codexCustomFrames);
+  geminiCustom = false;
+  if (LittleFS.exists(GEMINI_SPRITE_FILE)) {
+    File f = LittleFS.open(GEMINI_SPRITE_FILE, "r");
+    if (f && f.size() >= 1) {
+      uint8_t cnt = f.read();
+      size_t expected = 1 + (size_t)cnt * GEMINI_FRAME_BYTES;
+      if (cnt > 0 && cnt <= MAX_CUSTOM_FRAMES && (size_t)f.size() == expected) {
+        geminiCustom = true;
+        geminiCustomFrames = cnt;
+      }
+    }
+    if (f) f.close();
+  }
+
+  Serial.printf("[sprite] grok custom=%d frames=%d | codex custom=%d frames=%d | gemini custom=%d frames=%d\n",
+                claudeCustom, claudeCustomFrames, codexCustom, codexCustomFrames, geminiCustom,
+                geminiCustomFrames);
 }
 
 int claudeFrameCount() { return claudeCustom ? claudeCustomFrames : CLAUDE_SPRITE_FRAMES; }
 int codexFrameCount() { return codexCustom ? codexCustomFrames : CODEX_SPRITE_FRAMES; }
+int geminiFrameCount() { return geminiCustom ? geminiCustomFrames : GEMINI_SPRITE_FRAMES; }
 
 // Draws one sprite frame centered on screen, one row at a time so we never
 // need a full-frame buffer: each row comes either from the custom LittleFS
@@ -325,7 +361,9 @@ bool bridgeStale() {
 // True when the app currently on screen is waiting on a permission/approval
 // prompt — drives the red "look now, act" border flash.
 bool currentAppNeedsInput() {
-  return currentApp == APP_CLAUDE ? claudeStatus.needsInput : codexStatus.needsInput;
+  if (currentApp == APP_CODEX) return codexStatus.needsInput;
+  if (currentApp == APP_GEMINI) return geminiStatus.needsInput;
+  return claudeStatus.needsInput;
 }
 
 // Working vs idle is now conveyed by the sprite animation itself (moving vs
@@ -408,6 +446,11 @@ void drawClaudeSprite(int frameIdx) {
 void drawCodexSprite(int frameIdx) {
   drawSpriteFrame(codexCustom, CODEX_SPRITE_FILE, codex_sprite_frames, frameIdx, CODEX_SPRITE_W, CODEX_SPRITE_H,
                   CODEX_FRAME_BYTES);
+}
+
+void drawGeminiSprite(int frameIdx) {
+  drawSpriteFrame(geminiCustom, GEMINI_SPRITE_FILE, gemini_sprite_frames, frameIdx, GEMINI_SPRITE_W,
+                  GEMINI_SPRITE_H, GEMINI_FRAME_BYTES);
 }
 
 String pctText(float pct) {
@@ -665,19 +708,27 @@ void drawQuotaText(float hourPct, float weekPct, bool force, const char *singleL
 enum CdType { CD_NONE, CD_5H, CD_WEEK };
 
 float currentHourPct() {
-  return currentApp == APP_CLAUDE ? claudeStatus.fiveHourPct : codexStatus.primaryPct;
+  if (currentApp == APP_CODEX) return codexStatus.primaryPct;
+  if (currentApp == APP_GEMINI) return geminiStatus.primaryPct;
+  return claudeStatus.fiveHourPct;
 }
 
 int currentHourResetMin() {
-  return currentApp == APP_CLAUDE ? claudeStatus.fiveHourResetMin : codexStatus.primaryResetMin;
+  if (currentApp == APP_CODEX) return codexStatus.primaryResetMin;
+  if (currentApp == APP_GEMINI) return geminiStatus.primaryResetMin;
+  return claudeStatus.fiveHourResetMin;
 }
 
 float currentWeekPct() {
-  return currentApp == APP_CLAUDE ? claudeStatus.sevenDayPct : codexStatus.weeklyPct;
+  if (currentApp == APP_CODEX) return codexStatus.weeklyPct;
+  if (currentApp == APP_GEMINI) return geminiStatus.weeklyPct;
+  return claudeStatus.sevenDayPct;
 }
 
 int currentWeekResetMin() {
-  return currentApp == APP_CLAUDE ? claudeStatus.sevenDayResetMin : codexStatus.weeklyResetMin;
+  if (currentApp == APP_CODEX) return codexStatus.weeklyResetMin;
+  if (currentApp == APP_GEMINI) return geminiStatus.weeklyResetMin;
+  return claudeStatus.sevenDayResetMin;
 }
 
 CdType desiredCountdown() {
@@ -766,9 +817,12 @@ void drawAppLogo() {
     drawDotText("GROK", 18, 20, 5, 1, TFT_WHITE);
     return;
   }
-  for (int r = 0; r < CODEX_LOGO_H; r++) {
-    memcpy_P(rowBuf, codex_logo_0 + (size_t)r * CODEX_LOGO_W, (size_t)CODEX_LOGO_W * 2);
-    tft.pushImage(LOGO_X, LOGO_Y + r, CODEX_LOGO_W, 1, rowBuf);
+  const uint16_t *logo = currentApp == APP_GEMINI ? gemini_logo_0 : codex_logo_0;
+  int w = currentApp == APP_GEMINI ? GEMINI_LOGO_W : CODEX_LOGO_W;
+  int h = currentApp == APP_GEMINI ? GEMINI_LOGO_H : CODEX_LOGO_H;
+  for (int r = 0; r < h; r++) {
+    memcpy_P(rowBuf, logo + (size_t)r * w, (size_t)w * 2);
+    tft.pushImage(LOGO_X, LOGO_Y + r, w, 1, rowBuf);
   }
 }
 
@@ -805,6 +859,11 @@ float codexRingPct() {
   return max(codexStatus.weeklyPct, 0.0f);
 }
 
+float geminiRingPct() {
+  if (geminiStatus.primaryPct >= 0) return geminiStatus.primaryPct;
+  return max(geminiStatus.weeklyPct, 0.0f);
+}
+
 // Grok's ring percentage: the included-credit window when the bridge has it
 // (carried in sevenDayPct; fiveHourPct stays empty), otherwise elapsed
 // session time as a rough stand-in.
@@ -832,6 +891,10 @@ void drawActiveApp() {
     drawSquareRing(claudeRingPct(), currentStatusColor());
     if (showingCd == CD_NONE) drawClaudeSprite(claudeFrame);
     drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, true, grokQuotaLabel());
+  } else if (currentApp == APP_GEMINI) {
+    drawSquareRing(geminiRingPct(), currentStatusColor());
+    if (showingCd == CD_NONE) drawGeminiSprite(geminiFrame);
+    drawQuotaText(geminiStatus.primaryPct, geminiStatus.weeklyPct, true);
   } else {
     drawSquareRing(codexRingPct(), currentStatusColor());
     if (showingCd == CD_NONE) drawCodexSprite(codexFrame);
@@ -852,6 +915,9 @@ void refreshActiveApp() {
   if (currentApp == APP_CLAUDE) {
     drawSquareRing(claudeRingPct(), currentStatusColor());
     drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, false, grokQuotaLabel());
+  } else if (currentApp == APP_GEMINI) {
+    drawSquareRing(geminiRingPct(), currentStatusColor());
+    drawQuotaText(geminiStatus.primaryPct, geminiStatus.weeklyPct, false);
   } else {
     drawSquareRing(codexRingPct(), currentStatusColor());
     drawQuotaText(codexStatus.primaryPct, codexStatus.weeklyPct, false);
@@ -866,11 +932,9 @@ void refreshActiveApp() {
 // Redraws just the ring (cheap) - used for status color animation ticks
 // between full redraws.
 void redrawRingOnly() {
-  if (currentApp == APP_CLAUDE) {
-    drawSquareRing(claudeRingPct(), currentStatusColor());
-  } else {
-    drawSquareRing(codexRingPct(), currentStatusColor());
-  }
+  if (currentApp == APP_CLAUDE) drawSquareRing(claudeRingPct(), currentStatusColor());
+  else if (currentApp == APP_GEMINI) drawSquareRing(geminiRingPct(), currentStatusColor());
+  else drawSquareRing(codexRingPct(), currentStatusColor());
 }
 
 // Debounced working flag: `raw` has to hold its new value for
@@ -883,7 +947,7 @@ struct WorkFilter {
   bool primed = false;
   unsigned long changedMs = 0;
 };
-WorkFilter claudeWork, codexWork;
+WorkFilter claudeWork, codexWork, geminiWork;
 
 bool debouncedWorking(WorkFilter &f, bool raw, unsigned long now) {
   if (!f.primed) {
@@ -904,12 +968,12 @@ bool debouncedWorking(WorkFilter &f, bool raw, unsigned long now) {
 }
 
 // Who gets the screen:
-//   - display mode pinned (Mac app) -> that app, always
-//   - a needs-input prompt          -> that app, immediately
-//   - exactly one app working       -> that app, once the status has settled
-//   - both working                  -> keep the current app until it stops
-//   - neither working               -> rotate slowly (SWITCH_IDLE_MS); in auto
-//                                      mode the cycle is Claude -> Codex -> UP
+//   - display mode pinned            -> that app, always
+//   - exactly one needs-input prompt -> that app, immediately
+//   - exactly one app working        -> that app, once the status has settled
+//   - several working                -> keep the current app while it is one of them
+//   - none working                   -> rotate slowly; in auto mode the cycle is
+//                                       Grok -> Codex -> Gemini -> UP
 // Working/idle runs through WORK_DEBOUNCE_MS and every switch starts a
 // MIN_HOLD_MS floor, so a flapping status cannot strobe the screen.
 bool updateActiveApp() {
@@ -919,6 +983,12 @@ bool updateActiveApp() {
   // so a pinned or needs-input stretch does not leave them stale.
   bool claudeWorking = debouncedWorking(claudeWork, claudeStatus.status == "working", now);
   bool codexWorking = debouncedWorking(codexWork, codexStatus.status == "working", now);
+  bool geminiWorking = debouncedWorking(geminiWork, geminiStatus.status == "working", now);
+  bool working[3] = {claudeWorking, codexWorking, geminiWorking};
+  bool attention[3] = {claudeStatus.needsInput, codexStatus.needsInput, geminiStatus.needsInput};
+  ActiveApp apps[3] = {APP_CLAUDE, APP_CODEX, APP_GEMINI};
+  int workCount = (claudeWorking ? 1 : 0) + (codexWorking ? 1 : 0) + (geminiWorking ? 1 : 0);
+  int needCount = (attention[0] ? 1 : 0) + (attention[1] ? 1 : 0) + (attention[2] ? 1 : 0);
 
   if (displayMode == MODE_CLAUDE) {
     desired = APP_CLAUDE;
@@ -926,37 +996,44 @@ bool updateActiveApp() {
   } else if (displayMode == MODE_CODEX) {
     desired = APP_CODEX;
     upTurn = false;
-  } else if (claudeStatus.needsInput && !codexStatus.needsInput) {
-    desired = APP_CLAUDE; // approval prompt wins the screen
+  } else if (displayMode == MODE_GEMINI) {
+    desired = APP_GEMINI;
     upTurn = false;
-  } else if (codexStatus.needsInput && !claudeStatus.needsInput) {
-    desired = APP_CODEX;
+  } else if (needCount == 1) {
+    for (int i = 0; i < 3; i++)
+      if (attention[i]) desired = apps[i];
     upTurn = false;
   } else if (now - lastSwitchMs < MIN_HOLD_MS) {
     return false; // just switched - let the current app hold the screen
-  } else {
-    if (claudeWorking || codexWorking) upTurn = false; // work ends the UP slot
-    if (claudeWorking && !codexWorking) {
+  } else if (workCount == 1) {
+    upTurn = false;
+    for (int i = 0; i < 3; i++)
+      if (working[i]) desired = apps[i];
+  } else if (workCount > 1) {
+    upTurn = false;
+    bool currentWorking = (currentApp == APP_CLAUDE && claudeWorking) ||
+                          (currentApp == APP_CODEX && codexWorking) ||
+                          (currentApp == APP_GEMINI && geminiWorking);
+    if (!currentWorking) {
+      for (int i = 0; i < 3; i++)
+        if (working[i]) { desired = apps[i]; break; }
+    }
+  } else if (now - lastSwitchMs >= (upTurn ? UP_IDLE_MS : SWITCH_IDLE_MS)) {
+    lastSwitchMs = now;
+    // Several prompts fall through to here too: keep alternating between the
+    // assistants and never hide a prompt behind the UP page.
+    bool upAllowed = displayMode == MODE_AUTO && needCount == 0;
+    if (upTurn) {
+      upTurn = false;
       desired = APP_CLAUDE;
-    } else if (codexWorking && !claudeWorking) {
+    } else if (currentApp == APP_CLAUDE) {
       desired = APP_CODEX;
-    } else if (!claudeWorking && !codexWorking &&
-               now - lastSwitchMs >= (upTurn ? UP_IDLE_MS : SWITCH_IDLE_MS)) {
-      lastSwitchMs = now;
-      // Both prompting for input falls through to here too: keep alternating
-      // between them and never hide a prompt behind the UP page.
-      bool upAllowed = displayMode == MODE_AUTO &&
-                       !claudeStatus.needsInput && !codexStatus.needsInput;
-      if (upTurn) {
-        upTurn = false;
-        desired = APP_CLAUDE;
-      } else if (currentApp == APP_CLAUDE) {
-        desired = APP_CODEX;
-      } else if (upAllowed) {
-        upTurn = true; // Codex -> UP; currentApp stays, effectiveMode() switches
-      } else {
-        desired = APP_CLAUDE;
-      }
+    } else if (currentApp == APP_CODEX) {
+      desired = APP_GEMINI;
+    } else if (upAllowed) {
+      upTurn = true; // Gemini -> UP; currentApp stays, effectiveMode() switches
+    } else {
+      desired = APP_CLAUDE;
     }
   }
 
@@ -1195,6 +1272,17 @@ bool parseStatusJson(const String &payload) {
     claudeStatus.periodMonthly = strcmp(period, "month") == 0;
   }
 
+  JsonObject g = doc["gemini"];
+  if (!g.isNull()) {
+    geminiStatus.status = g["status"] | "unknown";
+    geminiStatus.tokensToday = g["tokens_today"] | 0;
+    geminiStatus.primaryPct = g["primary_pct"] | -1.0;
+    geminiStatus.primaryResetMin = g["primary_reset_min"] | -1;
+    geminiStatus.weeklyPct = g["weekly_pct"] | -1.0;
+    geminiStatus.weeklyResetMin = g["weekly_reset_min"] | -1;
+    geminiStatus.needsInput = g["needs_input"] | false;
+  }
+
   JsonObject x = doc["codex"];
   if (!x.isNull()) {
     codexStatus.status = x["status"] | "unknown";
@@ -1228,8 +1316,11 @@ DisplayMode effectiveMode() {
   unsigned long now = millis();
   bool claudeWorking = debouncedWorking(claudeWork, claudeStatus.status == "working", now);
   bool codexWorking = debouncedWorking(codexWork, codexStatus.status == "working", now);
-  bool idle = !claudeWorking && !codexWorking &&
-              !claudeStatus.needsInput && !codexStatus.needsInput;
+  bool geminiWorking = debouncedWorking(geminiWork, geminiStatus.status == "working", now);
+  bool idle = !claudeWorking && !codexWorking && !geminiWorking &&
+              !claudeStatus.needsInput && !codexStatus.needsInput && !geminiStatus.needsInput;
+  // Trading hours: a working assistant keeps the screen; stocks show only
+  // while every assistant is idle. Outside those hours, idle rotates through UP.
   if (idle && mainlandMarketOpen()) return MODE_STOCK;
   if (idle && upTurn) return MODE_UP;
   return MODE_AUTO;
@@ -1302,7 +1393,7 @@ void fillDeviceInfo(JsonDocument &doc) {
   doc["bridge"] = bridgeHost;
   doc["mode"] = displayModeName(displayMode);
   doc["effective"] = displayModeName(effectiveMode());
-  doc["showing"] = (currentApp == APP_CLAUDE) ? "claude" : "codex";
+  doc["showing"] = currentApp == APP_CODEX ? "codex" : currentApp == APP_GEMINI ? "gemini" : "claude";
   doc["last_update_s"] = everPolled ? (long)((millis() - lastSuccessMs) / 1000) : -1;
   doc["sprite_rev"] = spriteRev;
   doc["brightness"] = brightness;
@@ -1319,6 +1410,11 @@ void fillDeviceInfo(JsonDocument &doc) {
   x["custom_sprite"] = codexCustom;
   x["w"] = CODEX_SPRITE_W;
   x["h"] = CODEX_SPRITE_H;
+  JsonObject g = doc["gemini"].to<JsonObject>();
+  g["status"] = geminiStatus.status;
+  g["custom_sprite"] = geminiCustom;
+  g["w"] = GEMINI_SPRITE_W;
+  g["h"] = GEMINI_SPRITE_H;
 }
 
 // First data over either transport replaces the boot/portal screen.
@@ -1468,8 +1564,9 @@ void handleSerialFrame(char *line) {
     if (mode) {
       String m(mode);
       if (m == "auto") displayMode = MODE_AUTO;
-      else if (m == "claude") displayMode = MODE_CLAUDE;
+      else if (m == "claude" || m == "grok") displayMode = MODE_CLAUDE;
       else if (m == "codex") displayMode = MODE_CODEX;
+      else if (m == "gemini") displayMode = MODE_GEMINI;
       else if (m == "stock") displayMode = MODE_STOCK;
       else if (m == "up") displayMode = MODE_UP;
       // the effectiveMode transition handler in loop() repaints the chrome
@@ -1547,7 +1644,7 @@ void handleRoot() {
           "立刻替换动画，无需重新编译或烧录。GIF 太大可能因内存不足解码失败，换小一点的即可。</p>";
   html += "<form id='gifForm' method='POST' enctype='multipart/form-data' onsubmit='return setGifAction()'>";
   html += "<label>角色</label>";
-  html += "<select id='gifTarget'><option value='claude'>Grok</option><option value='codex'>Codex</option></select>";
+  html += "<select id='gifTarget'><option value='claude'>Grok</option><option value='codex'>Codex</option><option value='gemini'>Gemini</option></select>";
   html += "<label>GIF 文件</label><input type='file' name='file' accept='.gif' required>";
   html += "<button type='submit'>上传并应用</button>";
   html += "</form>";
@@ -1592,6 +1689,7 @@ void handleSave() {
 const char *displayModeName(DisplayMode m) {
   if (m == MODE_CLAUDE) return "claude";
   if (m == MODE_CODEX) return "codex";
+  if (m == MODE_GEMINI) return "gemini";
   if (m == MODE_STOCK) return "stock";
   if (m == MODE_UP) return "up";
   return "auto";
@@ -1608,12 +1706,13 @@ void handleApiInfo() {
 void handleApiDisplay() {
   String mode = webServer.arg("mode");
   if (mode == "auto") displayMode = MODE_AUTO;
-  else if (mode == "claude") displayMode = MODE_CLAUDE;
+  else if (mode == "claude" || mode == "grok") displayMode = MODE_CLAUDE;
   else if (mode == "codex") displayMode = MODE_CODEX;
+  else if (mode == "gemini") displayMode = MODE_GEMINI;
   else if (mode == "stock") displayMode = MODE_STOCK;
   else if (mode == "up") displayMode = MODE_UP;
   else {
-    webServer.send(400, "text/plain", "mode must be auto|claude|codex|stock|up");
+    webServer.send(400, "text/plain", "mode must be auto|claude|codex|gemini|stock|up");
     return;
   }
   Serial.printf("[api] display mode = %s\n", mode.c_str());
@@ -1685,8 +1784,8 @@ void handleApiBridge() {
 // as the custom .bin: [1 byte frame count][RGB565 frames...]. Lets the Mac
 // app mirror exactly what the device is showing (custom upload or built-in).
 void handleSpriteRaw(ActiveApp slot) {
-  bool custom = (slot == APP_CLAUDE) ? claudeCustom : codexCustom;
-  const char *binPath = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_FILE : CODEX_SPRITE_FILE;
+  bool custom = slot == APP_GEMINI ? geminiCustom : slot == APP_CODEX ? codexCustom : claudeCustom;
+  const char *binPath = slot == APP_GEMINI ? GEMINI_SPRITE_FILE : slot == APP_CODEX ? CODEX_SPRITE_FILE : CLAUDE_SPRITE_FILE;
   if (custom) {
     File f = LittleFS.open(binPath, "r");
     if (f) {
@@ -1695,10 +1794,10 @@ void handleSpriteRaw(ActiveApp slot) {
       return;
     }
   }
-  int frames = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_FRAMES : CODEX_SPRITE_FRAMES;
-  int w = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_W : CODEX_SPRITE_W;
-  int h = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_H : CODEX_SPRITE_H;
-  const uint16_t *const *arr = (slot == APP_CLAUDE) ? claude_sprite_frames : codex_sprite_frames;
+  int frames = slot == APP_GEMINI ? GEMINI_SPRITE_FRAMES : slot == APP_CODEX ? CODEX_SPRITE_FRAMES : CLAUDE_SPRITE_FRAMES;
+  int w = slot == APP_GEMINI ? GEMINI_SPRITE_W : slot == APP_CODEX ? CODEX_SPRITE_W : CLAUDE_SPRITE_W;
+  int h = slot == APP_GEMINI ? GEMINI_SPRITE_H : slot == APP_CODEX ? CODEX_SPRITE_H : CLAUDE_SPRITE_H;
+  const uint16_t *const *arr = slot == APP_GEMINI ? gemini_sprite_frames : slot == APP_CODEX ? codex_sprite_frames : claude_sprite_frames;
   size_t frameBytes = (size_t)w * h * 2;
   webServer.setContentLength(1 + (size_t)frames * frameBytes);
   webServer.send(200, "application/octet-stream", "");
@@ -1712,12 +1811,13 @@ void handleSpriteRaw(ActiveApp slot) {
 
 // Removes a custom sprite so the compiled-in default animation comes back.
 void handleSpriteReset(ActiveApp slot) {
-  const char *binPath = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_FILE : CODEX_SPRITE_FILE;
+  const char *binPath = slot == APP_GEMINI ? GEMINI_SPRITE_FILE : slot == APP_CODEX ? CODEX_SPRITE_FILE : CLAUDE_SPRITE_FILE;
   LittleFS.remove(binPath);
   spriteRev++;
   loadCustomSpriteState();
-  if (slot == APP_CLAUDE) claudeFrame = 0;
-  else codexFrame = 0;
+  if (slot == APP_GEMINI) geminiFrame = 0;
+  else if (slot == APP_CODEX) codexFrame = 0;
+  else claudeFrame = 0;
   if (currentApp == slot) drawActiveApp();
   webServer.send(200, "text/plain", "ok");
 }
@@ -1933,18 +2033,19 @@ void handleSpriteUploadChunk(const char *gifPath) {
 }
 
 void handleSpriteUploadDone(ActiveApp slot) {
-  const char *gifPath = (slot == APP_CLAUDE) ? CLAUDE_GIF_FILE : CODEX_GIF_FILE;
-  const char *binPath = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_FILE : CODEX_SPRITE_FILE;
-  int tw = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_W : CODEX_SPRITE_W;
-  int th = (slot == APP_CLAUDE) ? CLAUDE_SPRITE_H : CODEX_SPRITE_H;
+  const char *gifPath = slot == APP_GEMINI ? GEMINI_GIF_FILE : slot == APP_CODEX ? CODEX_GIF_FILE : CLAUDE_GIF_FILE;
+  const char *binPath = slot == APP_GEMINI ? GEMINI_SPRITE_FILE : slot == APP_CODEX ? CODEX_SPRITE_FILE : CLAUDE_SPRITE_FILE;
+  int tw = slot == APP_GEMINI ? GEMINI_SPRITE_W : slot == APP_CODEX ? CODEX_SPRITE_W : CLAUDE_SPRITE_W;
+  int th = slot == APP_GEMINI ? GEMINI_SPRITE_H : slot == APP_CODEX ? CODEX_SPRITE_H : CLAUDE_SPRITE_H;
 
   bool ok = decodeGifToBin(gifPath, binPath, tw, th);
   LittleFS.remove(gifPath); // temp raw gif no longer needed once decoded
 
   spriteRev++;
   loadCustomSpriteState();
-  if (slot == APP_CLAUDE) claudeFrame = 0;
-  else codexFrame = 0;
+  if (slot == APP_GEMINI) geminiFrame = 0;
+  else if (slot == APP_CODEX) codexFrame = 0;
+  else claudeFrame = 0;
   if (currentApp == slot) drawActiveApp();
 
   if (ok) {
@@ -1967,14 +2068,19 @@ void setupWebServer() {
   webServer.on("/api/screen", HTTP_POST, handleApiScreen);
   webServer.on("/sprite/claude/reset", HTTP_POST, []() { handleSpriteReset(APP_CLAUDE); });
   webServer.on("/sprite/codex/reset", HTTP_POST, []() { handleSpriteReset(APP_CODEX); });
+  webServer.on("/sprite/gemini/reset", HTTP_POST, []() { handleSpriteReset(APP_GEMINI); });
   webServer.on("/sprite/claude/raw", HTTP_GET, []() { handleSpriteRaw(APP_CLAUDE); });
   webServer.on("/sprite/codex/raw", HTTP_GET, []() { handleSpriteRaw(APP_CODEX); });
+  webServer.on("/sprite/gemini/raw", HTTP_GET, []() { handleSpriteRaw(APP_GEMINI); });
   webServer.on(
       "/sprite/claude", HTTP_POST, []() { handleSpriteUploadDone(APP_CLAUDE); },
       []() { handleSpriteUploadChunk(CLAUDE_GIF_FILE); });
   webServer.on(
       "/sprite/codex", HTTP_POST, []() { handleSpriteUploadDone(APP_CODEX); },
       []() { handleSpriteUploadChunk(CODEX_GIF_FILE); });
+  webServer.on(
+      "/sprite/gemini", HTTP_POST, []() { handleSpriteUploadDone(APP_GEMINI); },
+      []() { handleSpriteUploadChunk(GEMINI_GIF_FILE); });
   webServer.begin();
   Serial.printf("[web] admin server listening on http://%s/\n", WiFi.localIP().toString().c_str());
 }
@@ -2060,7 +2166,7 @@ void loop() {
     if (wiredActive()) requestUpOverSerial();
     drawUpScreen();
     // In auto mode this is the UP rotation slot: keep stepping the rotation so
-    // it hands back to Claude (the transition above repaints the pet).
+    // it hands back to Grok (the transition above repaints the pet).
     if (displayMode == MODE_AUTO) updateActiveApp();
   } else if (eff == MODE_STOCK) {
     // stock watchlist: HTTP poll unless the serial link is pushing #STOCK
@@ -2075,6 +2181,7 @@ void loop() {
       lastAnimMs = nowMs;
       bool claudeWorking = claudeStatus.status == "working";
       bool codexWorking = codexStatus.status == "working";
+      bool geminiWorking = geminiStatus.status == "working";
       if (showingCd != CD_NONE) {
         // countdown owns the center area: no sprite frames over it
       } else if (currentApp == APP_CLAUDE && claudeWorking) {
@@ -2083,6 +2190,9 @@ void loop() {
       } else if (currentApp == APP_CODEX && codexWorking) {
         codexFrame = (codexFrame + 1) % codexFrameCount();
         drawCodexSprite(codexFrame);
+      } else if (currentApp == APP_GEMINI && geminiWorking) {
+        geminiFrame = (geminiFrame + 1) % geminiFrameCount();
+        drawGeminiSprite(geminiFrame);
       }
     }
 

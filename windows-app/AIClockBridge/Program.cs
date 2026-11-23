@@ -3,9 +3,8 @@ using System.Text.Json;
 
 namespace AIClockBridge;
 
-// Entry point. Runs tray-only (no main window) and starts the /status HTTP
-// server that the ESP8266 clock polls — the same endpoints and JSON shapes as
-// the Mac app, so the firmware can't tell which OS the bridge runs on.
+// Entry point. Tray only, plus the HTTP server the ESP8266 polls.
+// The Mac app is an older Claude/Codex port and does not serve Gemini.
 // Headless smoke test for the petdex -> GIF -> device pipeline (same code the
 // pet picker window uses): AIClockBridge --test-pet <slug> <claude|codex> <host>
 static class Program
@@ -66,10 +65,6 @@ static class Program
         // Releases live in versioned folders, so an upgrade moves the exe out
         // from under an existing Run entry. Repoint it at this build.
         AutoStart.SelfHeal();
-
-        // Same idea for the Claude status hook script this build ships.
-        var hookRefresh = ClaudeHooks.RefreshScript();
-        if (hookRefresh != null) Log.Write($"[hooks] grok status script {hookRefresh}");
 
         var service = new StatusService();
         var usage = new UsageFetcher();
@@ -194,7 +189,7 @@ static class Program
         var slug = args[1];
         var slot = args[2];
         if (args.Length >= 4) DeviceClient.Host = args[3];
-        var (w, h) = slot == "claude" ? (111, 120) : (120, 120);
+        var (w, h) = slot == "claude" ? (111, 120) : (120, 120); // gemini uses the codex-sized frame
         var state = PetdexService.States.First(s => s.Id == "running");
         try
         {
