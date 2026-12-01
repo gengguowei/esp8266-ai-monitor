@@ -36,6 +36,7 @@ sealed class TrayAppContext : ApplicationContext
     readonly ToolStripMenuItem _stockErrorItem = new("") { Enabled = false, Visible = false };
     readonly Dictionary<string, ToolStripMenuItem> _modeItems = new();
     ToolStripMenuItem _autoStartItem;
+    ToolStripMenuItem _hooksSyncItem;
     /// Set while we write Checked ourselves, so the resync does not re-enter the
     /// toggle handler and rewrite the registry on every menu open.
     bool _syncingAutoStart;
@@ -72,6 +73,7 @@ sealed class TrayAppContext : ApplicationContext
             RefreshStockError();
             RefreshUpInfo();
             SyncAutoStartItem();
+            SyncHooksSyncItem();
             _ = RefreshDeviceSection();
         };
         _usage.OnUpdate = () =>
@@ -168,6 +170,13 @@ sealed class TrayAppContext : ApplicationContext
         };
         _autoStartItem.CheckedChanged += (_, _) => ToggleAutoStart();
         _menu.Items.Add(_autoStartItem);
+
+        _hooksSyncItem = new ToolStripMenuItem("启用审批/提问强提示同步（Codex / Grok / Antigravity）")
+        {
+            Checked = AgentHooks.IsAllInstalled(),
+        };
+        _hooksSyncItem.Click += (_, _) => InstallHooksAction();
+        _menu.Items.Add(_hooksSyncItem);
 
         _menu.Items.Add(_stockErrorItem);
         _menu.Items.Add(_upInfoItem);
@@ -286,6 +295,32 @@ sealed class TrayAppContext : ApplicationContext
         _syncingAutoStart = true;
         _autoStartItem.Checked = enabled;
         _syncingAutoStart = false;
+    }
+
+    void SyncHooksSyncItem()
+    {
+        if (_hooksSyncItem != null) _hooksSyncItem.Checked = AgentHooks.IsAllInstalled();
+    }
+
+    void InstallHooksAction()
+    {
+        try
+        {
+            var r = AgentHooks.InstallAll(port: _port);
+            SyncHooksSyncItem();
+            Toast("审批/提问强提示同步已启用",
+                "已为三家工具写入毫秒级状态与审批/提问 Hook：\n"
+                + $"• Codex：{r.CodexHooksPath}\n"
+                + $"• Grok：{r.GrokHooksPath}\n"
+                + $"• Antigravity：{r.AntigravityHooksPath}\n\n"
+                + "注意事项：\n"
+                + "1. Codex 需在终端运行一次 /hooks 确认信任新命令。\n"
+                + "2. 已打开的 Antigravity 窗口会在新建对话或重开后加载新 Hook（当前已内置日志兜底监听）。");
+        }
+        catch (Exception e)
+        {
+            Toast("配置 Hook 失败", e.Message);
+        }
     }
 
     /// Older READMEs told people to drop a shortcut into shell:startup by hand.

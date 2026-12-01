@@ -23,6 +23,7 @@
     <Compile Include="../AIClockBridge/GeminiUsage.cs" Link="GeminiUsage.cs" />
     <Compile Include="../AIClockBridge/UsageFetcher.cs" Link="UsageFetcher.cs" />
     <Compile Include="../AIClockBridge/StatusService.cs" Link="StatusService.cs" />
+    <Compile Include="../AIClockBridge/AgentHooks.cs" Link="AgentHooks.cs" />
     <Compile Include="../AIClockBridge/ChinaMarketCalendar.cs" Link="ChinaMarketCalendar.cs" />
     <Compile Include="../AIClockBridge/Settings.cs" Link="Settings.cs" />
   </ItemGroup>

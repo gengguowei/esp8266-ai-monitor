@@ -21,7 +21,8 @@ class ClaudeStatus
     public double? SevenDayPct;
     public int? SevenDayResetMin;
     public string Period = "week"; // Grok credit window: "week" or "month"
-    public bool NeedsInput; // waiting on a permission/approval prompt
+    public bool NeedsInput; // waiting on a permission/approval or question prompt
+    public string Attention; // null | "approval" | "question"
 }
 
 class CodexStatus
@@ -35,6 +36,7 @@ class CodexStatus
     public int? WeeklyWindowMin;
     public int? WeeklyResetMin;
     public bool NeedsInput;
+    public string Attention; // null | "approval" | "question"
 }
 
 class GeminiStatus
@@ -46,6 +48,7 @@ class GeminiStatus
     public double? WeeklyPct;
     public int? WeeklyResetMin;
     public bool NeedsInput;
+    public string Attention; // null | "approval" | "question"
 }
 
 class StatusSnapshot
@@ -80,6 +83,7 @@ class StatusSnapshot
             WriteNullable(w, "seven_day_reset_min", Claude.SevenDayResetMin);
             w.WriteString("period", Claude.Period == "month" ? "month" : "week");
             w.WriteBoolean("needs_input", Claude.NeedsInput);
+            WriteNullableString(w, "attention", Claude.NeedsInput ? Claude.Attention : null);
             w.WriteEndObject();
             w.WriteStartObject("codex");
             w.WriteString("status", Codex.Status);
@@ -91,6 +95,7 @@ class StatusSnapshot
             WriteNullable(w, "weekly_window_min", Codex.WeeklyWindowMin);
             WriteNullable(w, "weekly_reset_min", Codex.WeeklyResetMin);
             w.WriteBoolean("needs_input", Codex.NeedsInput);
+            WriteNullableString(w, "attention", Codex.NeedsInput ? Codex.Attention : null);
             w.WriteEndObject();
             w.WriteStartObject("gemini");
             w.WriteString("status", Gemini.Status);
@@ -100,10 +105,16 @@ class StatusSnapshot
             WriteNullable(w, "weekly_pct", Gemini.WeeklyPct);
             WriteNullable(w, "weekly_reset_min", Gemini.WeeklyResetMin);
             w.WriteBoolean("needs_input", Gemini.NeedsInput);
+            WriteNullableString(w, "attention", Gemini.NeedsInput ? Gemini.Attention : null);
             w.WriteEndObject();
             w.WriteEndObject();
         }
         return ms.ToArray();
+    }
+
+    static void WriteNullableString(Utf8JsonWriter w, string name, string v)
+    {
+        if (!string.IsNullOrEmpty(v)) w.WriteString(name, v); else w.WriteNull(name);
     }
 
     static void WriteNullable(Utf8JsonWriter w, string name, double? v)
@@ -152,7 +163,7 @@ static class CloneHelper
 
 /// Reads the logs and derives status, with a small time cache so back-to-back
 /// HTTP polls and the mirror timer don't each re-scan the whole tree.
-sealed class StatusService
+sealed class StatusService : IDisposable
 {
     readonly string _claudeDir;
     readonly string _codexDir;
@@ -174,47 +185,68 @@ sealed class StatusService
 
     /// Whether the device backlight should be temporarily enabled. Windows
     /// session lock/suspend state supplies this without changing user brightness.
-    public Func<bool> ScreenOnProvider;
+    public Func<bool> ScreenOnProvider { get; set; }
 
-    // Hook-pushed live state (POST /event from Claude Code / Codex hooks).
-    // Events beat the mtime heuristic while fresh: "working" for up to 10min
-    // (a long tool run emits nothing between PreToolUse and PostToolUse),
-    // "idle" for 60s (long enough to kill the mtime tail after Stop, short
-    // enough that a session without hooks isn't stuck idle).
-    // ToolReturned: the last event was PostToolUse. The turn may continue, but
-    // a finished tool must not keep the screen in "working" for the long TTL
-    // that covers a tool which has not returned yet.
-    // ToolRunning: PreToolUse, the tool has not returned.
-    // ToolReturned: PostToolUse. A bare prompt (UserPromptSubmit) is neither.
+    /// Fired when any agent's status or attention level changes from hooks,
+    /// delayed approval timers, or transcript file watchers.
+    public Action OnUrgentChange;
+
+    internal enum AttentionKind { None = 0, Approval = 1, Question = 2 }
+
     record AgentEvent(string State, double At, bool ToolReturned = false, bool ToolRunning = false);
+    record SessionState(
+        AgentEvent Event,
+        AttentionKind AttentionKind = AttentionKind.None,
+        double? AttentionAt = null,
+        double? PendingApprovalAfter = null,
+        bool PendingFeedbackReview = false);
 
     AgentEvent _claudeEvent;
     AgentEvent _codexEvent;
-    readonly Dictionary<string, (AgentEvent Event, double? Attention)> _claudeSessions = new();
+    AgentEvent _geminiEvent;
+    readonly Dictionary<string, SessionState> _claudeSessions = new();
+    readonly Dictionary<string, SessionState> _codexSessions = new();
+    readonly Dictionary<string, SessionState> _geminiSessions = new();
     readonly Dictionary<string, AgentEvent> _claudeTranscriptEvents = new();
+    readonly Dictionary<string, AttentionKind> _claudeTranscriptAttention = new();
+    readonly Dictionary<string, (AgentEvent Event, AttentionKind Attention)> _geminiTranscriptStates = new();
+    AttentionKind _codexTranscriptAttention = AttentionKind.None;
+    double _codexTranscriptAttentionAt;
     string _lastClaudeStatus;
-    // "needs input": a permission/approval prompt is on screen, waiting on the
-    // user. Set by an attention event, cleared by the next concrete lifecycle
-    // event (the prompt got answered) or by TTL.
+    string _lastEmittedSignature;
+    readonly List<FileSystemWatcher> _watchers = new();
+    System.Threading.Timer _watcherDebounceTimer;
+    bool _disposed;
+
+    // Sessionless attention fallback (for callers that omit session_id).
+    AttentionKind _claudeAttentionKind = AttentionKind.None;
     double? _claudeNeedsInputAt;
+    AttentionKind _codexAttentionKind = AttentionKind.None;
     double? _codexNeedsInputAt;
+    AttentionKind _geminiAttentionKind = AttentionKind.None;
+    double? _geminiNeedsInputAt;
+
     const double WorkingEventTTL = 3 * 60; // tool still running, no PostToolUse yet
     const double PostToolGrace = 20;       // tool already returned
     const double PromptGrace = 45;         // prompt submitted, no tool call yet
     const double IdleEventTTL = 60;
     const double NeedsInputTTL = 5 * 60;
+    const double AntigravityApprovalDelaySec = 1.2;
 
     static readonly HashSet<string> WorkingEvents = new()
     {
         "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop",
-        "PreCompact", "PostCompact", "WorktreeCreate",
+        "PreCompact", "PostCompact", "WorktreeCreate", "PreInvocation", "PostInvocation",
     };
-    static readonly HashSet<string> IdleEvents = new() { "Stop", "SessionEnd", "SessionStart" };
-    // Codex PermissionRequest and MCP Elicitation are always a real "act now"
-    // prompt. Claude's Notification is broader — it also fires on task
-    // completion / 60s-idle — so it only counts as needs-input when its
-    // message is actually a permission request.
+    static readonly HashSet<string> IdleEvents = new() { "Stop", "SessionEnd", "SessionStart", "Interrupt" };
     static readonly HashSet<string> AttentionEvents = new() { "Elicitation", "PermissionRequest" };
+    static readonly HashSet<string> QuestionTools = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "request_user_input", "ask_question", "askuserquestion", "ask_user_question", "ask_user",
+    };
+
+    static bool IsQuestionTool(string toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && QuestionTools.Contains(toolName.Trim());
 
     static bool IsPermissionNotification(string message)
     {
@@ -222,68 +254,389 @@ sealed class StatusService
         return m.Contains("permission") || m.Contains("approve") || m.Contains("approval");
     }
 
-    /// Called by the /event endpoint. Unknown event names are ignored.
-    /// `message` is only sent for Claude's Notification hook.
-    public void RecordEvent(string agent, string ev, string message = null, string sessionId = null)
+    static bool IsQuestionNotification(string message)
     {
+        var m = message?.ToLowerInvariant() ?? "";
+        return m.Contains("question") || m.Contains("elicitation");
+    }
+
+    static string NormalizeAgent(string agent) => agent?.ToLowerInvariant() switch
+    {
+        "grok" => "claude",
+        "antigravity" => "gemini",
+        _ => agent?.ToLowerInvariant() ?? ""
+    };
+
+    /// Called by the /event and /hook/* endpoints. Unknown event names are ignored.
+    public void RecordEvent(string agent, string ev, string message = null, string sessionId = null,
+                            string toolName = null, bool? requiresApproval = null)
+    {
+        bool changed = false;
+        double? scheduleDelayMs = null;
         lock (_lock)
         {
             var now = Now();
-            // The slot used to be Claude. Hooks and older callers may still say
-            // either name; both land on this same tracker.
-            if (agent == "grok") agent = "claude";
+            agent = NormalizeAgent(agent);
             ev = CanonicalEvent(ev);
-            if (agent == "claude" && ev == "Notification" && message == "idle_prompt") ev = "Stop";
-            if (agent == "claude" && !string.IsNullOrWhiteSpace(sessionId))
+            if (ev == "Notification" && message == "idle_prompt") ev = "Stop";
+
+            if (agent is "claude" or "codex" or "gemini" && !string.IsNullOrWhiteSpace(sessionId))
             {
-                Log.Write($"[status] claude hook={ev}; tracked_sessions={_claudeSessions.Count}");
-                foreach (var key in _claudeSessions.Where(p => now - p.Value.Event.At > IdleThreshold)
-                    .Select(p => p.Key).ToArray()) _claudeSessions.Remove(key);
-                if (ev == "SessionEnd") { _claudeSessions.Remove(sessionId); return; }
-                var attention = AttentionEvents.Contains(ev)
-                    || (ev == "Notification" && IsPermissionNotification(message));
-                if (!attention && !WorkingEvents.Contains(ev) && !IdleEvents.Contains(ev)
-                    && ev != "StopFailure" && ev != "PostToolUseFailure" && ev != "ElicitationResult") return;
-                if (_claudeSessions.Count >= 256 && !_claudeSessions.ContainsKey(sessionId)) return;
-                _claudeSessions.TryGetValue(sessionId, out var previous);
-                var sessionState = attention ? previous.Event?.State ?? "idle"
-                    : IdleEvents.Contains(ev) || ev == "StopFailure" ? "idle" : "working";
+                var sessions = agent == "codex" ? _codexSessions : agent == "gemini" ? _geminiSessions : _claudeSessions;
+                foreach (var key in sessions.Where(p => now - p.Value.Event.At > IdleThreshold)
+                    .Select(p => p.Key).ToArray()) sessions.Remove(key);
+                if (ev == "SessionEnd")
+                {
+                    sessions.Remove(sessionId);
+                    changed = HasUrgentChangeLocked(now);
+                    goto done;
+                }
+
+                var isPerm = ev == "PermissionRequest" || (ev == "Notification" && IsPermissionNotification(message));
+                var isQuestion = ev == "Elicitation"
+                    || (ev == "Notification" && IsQuestionNotification(message))
+                    || (ev == "PreToolUse" && IsQuestionTool(toolName));
+
+                if (!isPerm && !isQuestion && !WorkingEvents.Contains(ev) && !IdleEvents.Contains(ev)
+                    && ev != "StopFailure" && ev != "PostToolUseFailure" && ev != "ElicitationResult")
+                    return;
+
+                if (sessions.Count >= 256 && !sessions.ContainsKey(sessionId)) return;
+                sessions.TryGetValue(sessionId, out var previous);
+
+                var isIdleEv = IdleEvents.Contains(ev) || ev == "StopFailure";
+                var sessionState = (isPerm || isQuestion)
+                    ? previous?.Event?.State ?? "idle"
+                    : isIdleEv ? "idle" : "working";
                 var toolReturned = ev == "PostToolUse" || ev == "PostToolUseFailure";
                 var toolRunning = ev == "PreToolUse";
-                _claudeSessions[sessionId] = (new AgentEvent(sessionState, now, toolReturned, toolRunning), attention ? now : null);
-                return;
+
+                var attnKind = AttentionKind.None;
+                double? attnAt = null;
+                double? pendingAfter = null;
+                var pendingFeedback = previous?.PendingFeedbackReview ?? false;
+
+                if (isPerm)
+                {
+                    attnKind = AttentionKind.Approval;
+                    attnAt = now;
+                }
+                else if (isQuestion)
+                {
+                    attnKind = AttentionKind.Question;
+                    attnAt = now;
+                }
+                else if (agent == "gemini" && ev == "PreToolUse" && message == "request_feedback")
+                {
+                    pendingFeedback = true;
+                }
+                else if (agent == "gemini" && ev == "PreToolUse" && requiresApproval == true)
+                {
+                    pendingAfter = now + AntigravityApprovalDelaySec;
+                    scheduleDelayMs = AntigravityApprovalDelaySec * 1000.0 + 50.0;
+                }
+                else if (agent == "gemini" && ev == "Stop" && pendingFeedback
+                         && (string.IsNullOrEmpty(message) || message == "NO_TOOL_CALL"))
+                {
+                    attnKind = AttentionKind.Approval;
+                    attnAt = now;
+                    pendingFeedback = false;
+                }
+                else if (ev is "PreInvocation" or "UserPromptSubmit")
+                {
+                    pendingFeedback = false;
+                }
+
+                sessions[sessionId] = new SessionState(
+                    new AgentEvent(sessionState, now, toolReturned, toolRunning),
+                    attnKind, attnAt, pendingAfter, pendingFeedback);
+
+                if (agent == "claude")
+                    Log.Write($"[status] claude hook={ev}; tracked_sessions={sessions.Count}");
+                changed = HasUrgentChangeLocked(now);
+                goto done;
             }
-            // Claude Notification: flash only for permission prompts, not for
-            // "task done / waiting for your input" notifications.
+
+            // Sessionless fallback (e.g. legacy curl hooks without session_id).
             if (ev == "Notification")
             {
                 if (IsPermissionNotification(message))
-                {
-                    if (agent == "claude") _claudeNeedsInputAt = now;
-                    else if (agent == "codex") _codexNeedsInputAt = now;
-                }
-                return;
+                    SetSessionlessAttention(agent, AttentionKind.Approval, now);
+                else if (IsQuestionNotification(message))
+                    SetSessionlessAttention(agent, AttentionKind.Question, now);
+                changed = HasUrgentChangeLocked(now);
+                goto done;
             }
-            if (AttentionEvents.Contains(ev))
+            if (ev == "PermissionRequest")
             {
-                if (agent == "claude") _claudeNeedsInputAt = now;
-                else if (agent == "codex") _codexNeedsInputAt = now;
-                return;
+                SetSessionlessAttention(agent, AttentionKind.Approval, now);
+                changed = HasUrgentChangeLocked(now);
+                goto done;
             }
+            if (ev == "Elicitation" || (ev == "PreToolUse" && IsQuestionTool(toolName)))
+            {
+                SetSessionlessAttention(agent, AttentionKind.Question, now);
+                changed = HasUrgentChangeLocked(now);
+                goto done;
+            }
+
             string state;
             if (WorkingEvents.Contains(ev)) state = "working";
-            else if (IdleEvents.Contains(ev)) state = "idle";
+            else if (IdleEvents.Contains(ev) || ev == "StopFailure") state = "idle";
+            else if (ev == "PostToolUseFailure" || ev == "ElicitationResult") state = "working";
             else return;
+
             var e = new AgentEvent(state, now,
                 ev == "PostToolUse" || ev == "PostToolUseFailure",
                 ev == "PreToolUse");
-            // any concrete lifecycle event means the prompt (if any) was answered
-            if (agent == "claude") { _claudeEvent = e; _claudeNeedsInputAt = null; }
-            else if (agent == "codex") { _codexEvent = e; _codexNeedsInputAt = null; }
+            if (agent == "claude") { _claudeEvent = e; _claudeNeedsInputAt = null; _claudeAttentionKind = AttentionKind.None; }
+            else if (agent == "codex") { _codexEvent = e; _codexNeedsInputAt = null; _codexAttentionKind = AttentionKind.None; }
+            else if (agent == "gemini") { _geminiEvent = e; _geminiNeedsInputAt = null; _geminiAttentionKind = AttentionKind.None; }
+            changed = HasUrgentChangeLocked(now);
         }
+    done:
+        if (scheduleDelayMs.HasValue) ScheduleDelayedRecheck((int)scheduleDelayMs.Value);
+        if (changed) OnUrgentChange?.Invoke();
+    }
+
+    void SetSessionlessAttention(string agent, AttentionKind kind, double now)
+    {
+        if (agent == "claude") { _claudeAttentionKind = kind; _claudeNeedsInputAt = now; }
+        else if (agent == "codex") { _codexAttentionKind = kind; _codexNeedsInputAt = now; }
+        else if (agent == "gemini") { _geminiAttentionKind = kind; _geminiNeedsInputAt = now; }
+    }
+
+    void ScheduleDelayedRecheck(int delayMs)
+    {
+        if (_disposed) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(delayMs);
+            if (_disposed) return;
+            bool changed;
+            lock (_lock)
+            {
+                _cachedAt = 0;
+                changed = HasUrgentChangeLocked(Now());
+            }
+            if (changed) OnUrgentChange?.Invoke();
+        });
+    }
+
+    /// Parses raw hook stdin JSON from /hook/{codex|grok|gemini} and returns the
+    /// exact stdout JSON payload expected by that tool's hook runner.
+    public byte[] IngestHookPayload(string agent, ReadOnlySpan<byte> body)
+    {
+        agent = NormalizeAgent(agent);
+        string ev = null, message = null, sessionId = null, toolName = null;
+        bool? requiresApproval = null;
+
+        if (!body.IsEmpty)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body.ToArray());
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    ev = StringVal(root, "hook_event_name") ?? StringVal(root, "hookEventName");
+                    sessionId = StringVal(root, "session_id")
+                        ?? StringVal(root, "sessionId")
+                        ?? StringVal(root, "conversationId");
+                    toolName = StringVal(root, "tool_name") ?? StringVal(root, "toolName");
+
+                    JsonElement toolArgs = default;
+                    bool hasToolArgs = false;
+                    if (TryProp(root, "toolCall", out var toolCall))
+                    {
+                        toolName ??= StringVal(toolCall, "name");
+                        if (TryProp(toolCall, "args", out var a)) { toolArgs = a; hasToolArgs = true; }
+                    }
+                    else if (TryProp(root, "tool_input", out var ti))
+                    {
+                        toolArgs = ti; hasToolArgs = true;
+                    }
+
+                    var notifType = StringVal(root, "notification_type");
+                    if (notifType == "permission_prompt") message = "permission";
+                    else if (notifType == "elicitation_dialog") message = "question";
+                    else if (notifType == "idle_prompt") message = "idle_prompt";
+                    else message = StringVal(root, "message") ?? StringVal(root, "title");
+
+                    if (agent == "gemini")
+                    {
+                        var canon = CanonicalEvent(ev);
+                        if (canon == "PreToolUse" && hasToolArgs)
+                        {
+                            if (string.Equals(toolName, "run_command", StringComparison.OrdinalIgnoreCase)
+                                && IsTrueFlag(toolArgs, "BypassSandbox"))
+                            {
+                                requiresApproval = true;
+                            }
+                            else if (toolName is "read_file" or "write_file" or "edit_file")
+                            {
+                                var targetPath = StringVal(toolArgs, "Path");
+                                if (!string.IsNullOrWhiteSpace(targetPath)
+                                    && IsOutsideWorkspace(targetPath, root))
+                                    requiresApproval = true;
+                            }
+                            if (toolName is "write_file" or "edit_file"
+                                && TryProp(toolArgs, "ArtifactMetadata", out var meta)
+                                && IsTrueFlag(meta, "RequestFeedback"))
+                            {
+                                message = "request_feedback";
+                            }
+                        }
+                        else if (canon == "Stop")
+                        {
+                            message = StringVal(root, "terminationReason") ?? message;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // malformed payload: still return valid hook stdout below
+            }
+        }
+
+        if (!string.IsNullOrEmpty(ev))
+            RecordEvent(agent, ev, message, sessionId, toolName, requiresApproval);
+
+        if (agent == "gemini")
+        {
+            var canon = CanonicalEvent(ev);
+            if (canon == "PreToolUse") return Encoding.UTF8.GetBytes("{\"decision\":\"allow\"}");
+            if (canon == "Stop") return Encoding.UTF8.GetBytes("{\"decision\":\"stop\"}");
+        }
+        return Encoding.UTF8.GetBytes("{}");
+    }
+
+    static bool IsTrueFlag(JsonElement obj, string key)
+    {
+        if (!TryProp(obj, key, out var v)) return false;
+        if (v.ValueKind == JsonValueKind.True) return true;
+        return v.ValueKind == JsonValueKind.String
+            && string.Equals(v.GetString(), "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsOutsideWorkspace(string targetPath, JsonElement hookRoot)
+    {
+        try
+        {
+            var fullTarget = Path.GetFullPath(targetPath);
+            var artifactDir = StringVal(hookRoot, "artifactDirectoryPath");
+            if (!string.IsNullOrWhiteSpace(artifactDir) && IsSubPath(fullTarget, artifactDir))
+                return false;
+            if (TryProp(hookRoot, "workspacePaths", out var ws) && ws.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in ws.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String
+                        && IsSubPath(fullTarget, item.GetString()))
+                        return false;
+                }
+                return ws.GetArrayLength() > 0;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    static bool IsSubPath(string fullPath, string rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir)) return false;
+        var rootFull = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var candFull = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return candFull.Equals(rootFull, StringComparison.OrdinalIgnoreCase)
+            || candFull.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void StartWatchers()
+    {
+        TryAddWatcher(_claudeDir, "*.jsonl");
+        TryAddWatcher(_codexDir, "*.jsonl");
+        TryAddWatcher(Path.Combine(_geminiDir, "brain"), "transcript.jsonl");
+    }
+
+    void TryAddWatcher(string dir, string filter)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return;
+            var w = new FileSystemWatcher(dir, filter)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
+                EnableRaisingEvents = true,
+            };
+            FileSystemEventHandler onFs = (_, _) => ScheduleWatcherRefresh();
+            w.Changed += onFs;
+            w.Created += onFs;
+            _watchers.Add(w);
+        }
+        catch { }
+    }
+
+    void ScheduleWatcherRefresh()
+    {
+        if (_disposed) return;
+        _watcherDebounceTimer ??= new System.Threading.Timer(_ =>
+        {
+            if (_disposed) return;
+            bool changed;
+            lock (_lock)
+            {
+                _cachedAt = 0;
+                changed = HasUrgentChangeLocked(Now());
+            }
+            if (changed) OnUrgentChange?.Invoke();
+        }, null, Timeout.Infinite, Timeout.Infinite);
+        try { _watcherDebounceTimer.Change(200, Timeout.Infinite); } catch { }
+    }
+
+    bool HasUrgentChangeLocked(double now)
+    {
+        var snap = BuildSnapshotLocked(now, updateCache: false);
+        var sig = $"{snap.Claude.Status}:{snap.Claude.Attention}|{snap.Codex.Status}:{snap.Codex.Attention}|{snap.Gemini.Status}:{snap.Gemini.Attention}";
+        if (sig == _lastEmittedSignature) return false;
+        _lastEmittedSignature = sig;
+        return true;
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _watcherDebounceTimer?.Dispose();
+        foreach (var w in _watchers) w.Dispose();
+        _watchers.Clear();
     }
 
     static bool NeedsInput(double? at, double now) => at.HasValue && now - at.Value < NeedsInputTTL;
+
+    static string AttentionString(AttentionKind kind) => kind switch
+    {
+        AttentionKind.Approval => "approval",
+        AttentionKind.Question => "question",
+        _ => null
+    };
+
+    static AttentionKind HigherAttention(AttentionKind a, AttentionKind b)
+    {
+        if (a == AttentionKind.Approval || b == AttentionKind.Approval) return AttentionKind.Approval;
+        if (a == AttentionKind.Question || b == AttentionKind.Question) return AttentionKind.Question;
+        return AttentionKind.None;
+    }
+
+    static AttentionKind ActiveSessionAttention(SessionState s, double now)
+    {
+        if (s.AttentionKind != AttentionKind.None && NeedsInput(s.AttentionAt, now))
+            return s.AttentionKind;
+        if (s.PendingApprovalAfter.HasValue && now >= s.PendingApprovalAfter.Value
+            && now - s.Event.At < NeedsInputTTL)
+            return AttentionKind.Approval;
+        return AttentionKind.None;
+    }
 
     /// Grok posts `preToolUse`; Claude Code posts `PreToolUse`. The sets keep
     /// the PascalCase names the rest of the matcher already uses.
@@ -341,94 +694,139 @@ sealed class StatusService
 
     public StatusSnapshot Snapshot()
     {
-        lock (_lock)
+        lock (_lock) return BuildSnapshotLocked(Now(), updateCache: true);
+    }
+
+    StatusSnapshot BuildSnapshotLocked(double now, bool updateCache = true)
+    {
+        StatusSnapshot snap;
+        if (_cached != null && now - _cachedAt < CacheTTL)
         {
-            var now = Now();
-            StatusSnapshot snap;
-            if (_cached != null && now - _cachedAt < CacheTTL)
+            snap = _cached.Clone();
+        }
+        else
+        {
+            snap = new StatusSnapshot(ReadClaude(), ReadCodex(), ReadGemini(), (long)now);
+            if (updateCache)
             {
-                snap = _cached.Clone();
-            }
-            else
-            {
-                snap = new StatusSnapshot(ReadClaude(), ReadCodex(), ReadGemini(), (long)now);
                 _cached = snap.Clone();
                 _cachedAt = now;
             }
-            snap.Ts = (long)now;
-
-            // overlays are cheap and applied on every call, so hook events and
-            // fresh quota show through instantly even while the log scan is cached
-            if (Usage != null)
-            {
-                var nowOffset = DateTimeOffset.FromUnixTimeMilliseconds((long)(now * 1000));
-                var cu = Usage.Claude;
-                snap.Claude.FiveHourPct = cu.PrimaryPct;
-                snap.Claude.FiveHourResetMin = cu.RemainingPrimaryMinutes(nowOffset);
-                snap.Claude.SevenDayPct = cu.WeeklyPct;
-                snap.Claude.SevenDayResetMin = cu.RemainingWeeklyMinutes(nowOffset);
-                if (!string.IsNullOrEmpty(cu.Period)) snap.Claude.Period = cu.Period;
-                var xu = Usage.Codex;
-                if (UsageFetcher.HasNumbers(xu))
-                {
-                    snap.Codex.PrimaryPct = xu.PrimaryPct;
-                    snap.Codex.PrimaryResetMin = xu.RemainingPrimaryMinutes(nowOffset);
-                    snap.Codex.PrimaryWindowMin = xu.PrimaryPct.HasValue ? 300 : null;
-                    snap.Codex.WeeklyPct = xu.WeeklyPct;
-                    snap.Codex.WeeklyResetMin = xu.RemainingWeeklyMinutes(nowOffset);
-                    snap.Codex.WeeklyWindowMin = xu.WeeklyPct.HasValue ? 7 * 1440 : null;
-                }
-                else if (xu.AuthenticationError)
-                {
-                    snap.Codex.PrimaryPct = null;
-                    snap.Codex.PrimaryResetMin = null;
-                    snap.Codex.PrimaryWindowMin = null;
-                    snap.Codex.WeeklyPct = null;
-                    snap.Codex.WeeklyResetMin = null;
-                    snap.Codex.WeeklyWindowMin = null;
-                }
-                var gu = Usage.Gemini;
-                if (gu != null)
-                {
-                    snap.Gemini.PrimaryPct = gu.PrimaryPct;
-                    snap.Gemini.PrimaryResetMin = gu.RemainingPrimaryMinutes(nowOffset);
-                    snap.Gemini.WeeklyPct = gu.WeeklyPct;
-                    snap.Gemini.WeeklyResetMin = gu.RemainingWeeklyMinutes(nowOffset);
-                }
-            }
-            snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);
-            snap.Codex.Status = OverrideStatus(snap.Codex.Status, _codexEvent, now);
-            snap.Claude.NeedsInput = NeedsInput(_claudeNeedsInputAt, now);
-            // A lost Stop must not keep a completed turn working for ten minutes.
-            // Reconcile only the SAME session, and only with a newer transcript event.
-            foreach (var id in _claudeSessions.Keys.ToArray())
-            {
-                var tracked = _claudeSessions[id];
-                if (_claudeTranscriptEvents.TryGetValue(id, out var transcript)
-                    && transcript.State == "idle" && transcript.At >= tracked.Event.At)
-                    _claudeSessions[id] = (transcript, null);
-            }
-            var sessions = _claudeSessions.Values.Concat(_claudeTranscriptEvents
-                .Where(p => !_claudeSessions.ContainsKey(p.Key))
-                .Select(p => (Event: p.Value, Attention: (double?)null)))
-                .Where(s => now - s.Event.At < IdleThreshold).ToArray();
-            if (sessions.Length > 0)
-            {
-                if (sessions.Any(s => IsFreshWork(s.Event, now)))
-                    snap.Claude.Status = "working";
-                else snap.Claude.Status = "idle";
-                snap.Claude.NeedsInput |= sessions.Any(s => NeedsInput(s.Attention, now));
-            }
-            snap.Codex.NeedsInput = NeedsInput(_codexNeedsInputAt, now);
-            if (_lastClaudeStatus != snap.Claude.Status)
-            {
-                Log.Write($"[status] claude {_lastClaudeStatus ?? "unknown"}->{snap.Claude.Status};"
-                    + $" hook_sessions={_claudeSessions.Count}; transcript_sessions={_claudeTranscriptEvents.Count}");
-                _lastClaudeStatus = snap.Claude.Status;
-            }
-            snap.ScreenOn = ScreenOnProvider?.Invoke() ?? true;
-            return snap;
         }
+        snap.Ts = (long)now;
+
+        // overlays are cheap and applied on every call, so hook events and
+        // fresh quota show through instantly even while the log scan is cached
+        if (Usage != null)
+        {
+            var nowOffset = DateTimeOffset.FromUnixTimeMilliseconds((long)(now * 1000));
+            var cu = Usage.Claude;
+            snap.Claude.FiveHourPct = cu.PrimaryPct;
+            snap.Claude.FiveHourResetMin = cu.RemainingPrimaryMinutes(nowOffset);
+            snap.Claude.SevenDayPct = cu.WeeklyPct;
+            snap.Claude.SevenDayResetMin = cu.RemainingWeeklyMinutes(nowOffset);
+            if (!string.IsNullOrEmpty(cu.Period)) snap.Claude.Period = cu.Period;
+            var xu = Usage.Codex;
+            if (UsageFetcher.HasNumbers(xu))
+            {
+                snap.Codex.PrimaryPct = xu.PrimaryPct;
+                snap.Codex.PrimaryResetMin = xu.RemainingPrimaryMinutes(nowOffset);
+                snap.Codex.PrimaryWindowMin = xu.PrimaryPct.HasValue ? 300 : null;
+                snap.Codex.WeeklyPct = xu.WeeklyPct;
+                snap.Codex.WeeklyResetMin = xu.RemainingWeeklyMinutes(nowOffset);
+                snap.Codex.WeeklyWindowMin = xu.WeeklyPct.HasValue ? 7 * 1440 : null;
+            }
+            else if (xu.AuthenticationError)
+            {
+                snap.Codex.PrimaryPct = null;
+                snap.Codex.PrimaryResetMin = null;
+                snap.Codex.PrimaryWindowMin = null;
+                snap.Codex.WeeklyPct = null;
+                snap.Codex.WeeklyResetMin = null;
+                snap.Codex.WeeklyWindowMin = null;
+            }
+            var gu = Usage.Gemini;
+            if (gu != null)
+            {
+                snap.Gemini.PrimaryPct = gu.PrimaryPct;
+                snap.Gemini.PrimaryResetMin = gu.RemainingPrimaryMinutes(nowOffset);
+                snap.Gemini.WeeklyPct = gu.WeeklyPct;
+                snap.Gemini.WeeklyResetMin = gu.RemainingWeeklyMinutes(nowOffset);
+            }
+        }
+
+        // --- Claude / Grok ---
+        snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);
+        var claudeAttn = NeedsInput(_claudeNeedsInputAt, now) ? _claudeAttentionKind : AttentionKind.None;
+        foreach (var id in _claudeSessions.Keys.ToArray())
+        {
+            var tracked = _claudeSessions[id];
+            if (_claudeTranscriptEvents.TryGetValue(id, out var transcript)
+                && transcript.State == "idle" && transcript.At >= tracked.Event.At)
+            {
+                _claudeSessions[id] = new SessionState(transcript);
+            }
+        }
+        var claudeSessions = _claudeSessions.Values.Select(s => (s.Event, Attn: ActiveSessionAttention(s, now)))
+            .Concat(_claudeTranscriptEvents
+                .Where(p => !_claudeSessions.ContainsKey(p.Key))
+                .Select(p => (Event: p.Value, Attn: _claudeTranscriptAttention.TryGetValue(p.Key, out var a) ? a : AttentionKind.None)))
+            .Where(s => now - s.Event.At < IdleThreshold).ToArray();
+        if (claudeSessions.Length > 0)
+        {
+            snap.Claude.Status = claudeSessions.Any(s => IsFreshWork(s.Event, now)) ? "working" : "idle";
+            foreach (var s in claudeSessions) claudeAttn = HigherAttention(claudeAttn, s.Attn);
+        }
+        snap.Claude.NeedsInput = claudeAttn != AttentionKind.None;
+        snap.Claude.Attention = AttentionString(claudeAttn);
+
+        // --- Codex ---
+        snap.Codex.Status = OverrideStatus(snap.Codex.Status, _codexEvent, now);
+        var codexAttn = NeedsInput(_codexNeedsInputAt, now) ? _codexAttentionKind : AttentionKind.None;
+        if (_codexTranscriptAttention != AttentionKind.None && NeedsInput(_codexTranscriptAttentionAt, now))
+            codexAttn = HigherAttention(codexAttn, _codexTranscriptAttention);
+        var codexSessions = _codexSessions.Values.Where(s => now - s.Event.At < IdleThreshold).ToArray();
+        if (codexSessions.Length > 0)
+        {
+            snap.Codex.Status = codexSessions.Any(s => IsFreshWork(s.Event, now)) ? "working" : "idle";
+            foreach (var s in codexSessions) codexAttn = HigherAttention(codexAttn, ActiveSessionAttention(s, now));
+        }
+        snap.Codex.NeedsInput = codexAttn != AttentionKind.None;
+        snap.Codex.Attention = AttentionString(codexAttn);
+
+        // --- Gemini / Antigravity ---
+        snap.Gemini.Status = OverrideStatus(snap.Gemini.Status, _geminiEvent, now);
+        var geminiAttn = NeedsInput(_geminiNeedsInputAt, now) ? _geminiAttentionKind : AttentionKind.None;
+        foreach (var id in _geminiSessions.Keys.ToArray())
+        {
+            var tracked = _geminiSessions[id];
+            if (_geminiTranscriptStates.TryGetValue(id, out var tr)
+                && tr.Event.State == "idle" && tr.Event.At >= tracked.Event.At)
+            {
+                _geminiSessions[id] = new SessionState(tr.Event, tr.Attention, tr.Attention != AttentionKind.None ? tr.Event.At : null);
+            }
+        }
+        var geminiSessions = _geminiSessions.Values.Select(s => (s.Event, Attn: ActiveSessionAttention(s, now)))
+            .Concat(_geminiTranscriptStates
+                .Where(p => !_geminiSessions.ContainsKey(p.Key))
+                .Select(p => (Event: p.Value.Event, Attn: p.Value.Attention)))
+            .Where(s => now - s.Event.At < IdleThreshold).ToArray();
+        if (geminiSessions.Length > 0)
+        {
+            snap.Gemini.Status = geminiSessions.Any(s => IsFreshWork(s.Event, now)) ? "working" : "idle";
+            foreach (var s in geminiSessions) geminiAttn = HigherAttention(geminiAttn, s.Attn);
+        }
+        snap.Gemini.NeedsInput = geminiAttn != AttentionKind.None;
+        snap.Gemini.Attention = AttentionString(geminiAttn);
+
+        if (_lastClaudeStatus != snap.Claude.Status)
+        {
+            Log.Write($"[status] claude {_lastClaudeStatus ?? "unknown"}->{snap.Claude.Status};"
+                + $" hook_sessions={_claudeSessions.Count}; transcript_sessions={_claudeTranscriptEvents.Count}");
+            _lastClaudeStatus = snap.Claude.Status;
+        }
+        snap.ScreenOn = ScreenOnProvider?.Invoke() ?? true;
+        return snap;
     }
 
     // MARK: - helpers
@@ -507,6 +905,7 @@ sealed class StatusService
         double lastMtime = 0;
         double? firstActiveInWindow = null;
         _claudeTranscriptEvents.Clear();
+        _claudeTranscriptAttention.Clear();
 
         if (Directory.Exists(_claudeDir))
         {
@@ -581,14 +980,30 @@ sealed class StatusService
         if (string.IsNullOrEmpty(id) || !at.HasValue || at > now + 5) return;
         var type = StringVal(root, "type");
         string state = null;
+        var attn = AttentionKind.None;
         if (type == "user" || type == "api-request") state = "working";
         if (type == "assistant" && TryProp(root, "message", out var message))
         {
             var reason = StringVal(message, "stop_reason");
             state = reason == "end_turn" || reason == "stop_sequence" ? "idle" : "working";
+            if (state == "working" && now - at.Value < NeedsInputTTL
+                && TryProp(message, "content", out var content) && content.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var block in content.EnumerateArray())
+                {
+                    if (StringVal(block, "type") == "tool_use" && IsQuestionTool(StringVal(block, "name")))
+                    {
+                        attn = AttentionKind.Question;
+                        break;
+                    }
+                }
+            }
         }
         if (state != null && (!_claudeTranscriptEvents.TryGetValue(id, out var previous) || at >= previous.At))
+        {
             _claudeTranscriptEvents[id] = new AgentEvent(state, at.Value);
+            _claudeTranscriptAttention[id] = attn;
+        }
     }
 
     // MARK: - Codex
@@ -597,6 +1012,8 @@ sealed class StatusService
     {
         var now = Now();
         double lastMtime = 0;
+        _codexTranscriptAttention = AttentionKind.None;
+        _codexTranscriptAttentionAt = 0;
 
         // Whole-tree scan just for the freshest mtime (drives working/idle).
         if (Directory.Exists(_codexDir))
@@ -616,7 +1033,7 @@ sealed class StatusService
             }
         }
 
-        // Tokens + rate limits only from today's day directory.
+        // Tokens + rate limits + pending question tool calls from today's day directory.
         var today = DateTime.Today;
         var dayDir = Path.Combine(_codexDir, $"{today.Year:D4}", $"{today.Month:D2}", $"{today.Day:D2}");
 
@@ -629,42 +1046,86 @@ sealed class StatusService
         {
             foreach (var file in Directory.EnumerateFiles(dayDir, "*.jsonl"))
             {
+                double fileMtime = 0;
+                try
+                {
+                    fileMtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
+                        .ToUnixTimeMilliseconds() / 1000.0;
+                }
+                catch { }
+                var scanQuestions = now - fileMtime < IdleThreshold;
+
                 var lines = ReadLines(file);
                 if (lines == null) continue;
                 var sessionMaxTokens = 0;
+                var pendingQuestions = scanQuestions ? new Dictionary<string, double>() : null;
                 foreach (var line in lines)
                 {
-                    if (!line.Contains("\"token_count\"")) continue;
+                    var hasTokenCount = line.Contains("\"token_count\"");
+                    var hasCallEvent = scanQuestions && (line.Contains("\"function_call\"") || line.Contains("\"function_call_output\"")
+                        || line.Contains("\"task_complete\"") || line.Contains("\"turn_aborted\""));
+                    if (!hasTokenCount && !hasCallEvent) continue;
+
                     JsonDocument doc;
                     try { doc = JsonDocument.Parse(line); } catch { continue; }
                     var root = doc.RootElement;
-                    if (!TryProp(root, "payload", out var payload)
-                        || StringVal(payload, "type") != "token_count")
+                    if (TryProp(root, "payload", out var payload))
                     {
-                        doc.Dispose();
-                        continue;
-                    }
-                    if (TryProp(payload, "info", out var info)
-                        && TryProp(info, "total_token_usage", out var totalUsage))
-                    {
-                        var total = IntVal(totalUsage, "total_tokens");
-                        if (total > sessionMaxTokens) sessionMaxTokens = total;
-                    }
-                    if (TryProp(payload, "rate_limits", out var rl))
-                    {
-                        var e = ParseIso(StringVal(root, "timestamp")) ?? 0;
-                        if (e >= latestRateLimitsTs)
+                        var ptype = StringVal(payload, "type");
+                        if (ptype == "token_count")
                         {
-                            latestRateLimitsTs = e;
-                            latestRateLimitsDoc?.Dispose();
-                            latestRateLimitsDoc = doc; // keep doc alive for rl
-                            latestRateLimits = rl;
-                            continue;
+                            if (TryProp(payload, "info", out var info)
+                                && TryProp(info, "total_token_usage", out var totalUsage))
+                            {
+                                var total = IntVal(totalUsage, "total_tokens");
+                                if (total > sessionMaxTokens) sessionMaxTokens = total;
+                            }
+                            if (TryProp(payload, "rate_limits", out var rl))
+                            {
+                                var e = ParseIso(StringVal(root, "timestamp")) ?? 0;
+                                if (e >= latestRateLimitsTs)
+                                {
+                                    latestRateLimitsTs = e;
+                                    latestRateLimitsDoc?.Dispose();
+                                    latestRateLimitsDoc = doc; // keep doc alive for rl
+                                    latestRateLimits = rl;
+                                    continue;
+                                }
+                            }
+                        }
+                        else if (pendingQuestions != null)
+                        {
+                            if (ptype == "function_call" && IsQuestionTool(StringVal(payload, "name")))
+                            {
+                                var callId = StringVal(payload, "call_id") ?? "";
+                                var at = ParseIso(StringVal(root, "timestamp")) ?? fileMtime;
+                                pendingQuestions[callId] = at;
+                            }
+                            else if (ptype == "function_call_output")
+                            {
+                                var callId = StringVal(payload, "call_id") ?? "";
+                                pendingQuestions.Remove(callId);
+                            }
+                            else if (ptype is "task_complete" or "turn_aborted")
+                            {
+                                pendingQuestions.Clear();
+                            }
                         }
                     }
                     doc.Dispose();
                 }
                 tokensToday += sessionMaxTokens;
+                if (pendingQuestions != null)
+                {
+                    foreach (var at in pendingQuestions.Values)
+                    {
+                        if (now - at < NeedsInputTTL && at >= _codexTranscriptAttentionAt)
+                        {
+                            _codexTranscriptAttention = AttentionKind.Question;
+                            _codexTranscriptAttentionAt = at;
+                        }
+                    }
+                }
             }
         }
 
@@ -711,6 +1172,9 @@ sealed class StatusService
     {
         var now = Now();
         double lastMtime = 0;
+        _geminiTranscriptStates.Clear();
+        double? pendingApprovalDelayMs = null;
+
         var brain = Path.Combine(_geminiDir, "brain");
         if (Directory.Exists(brain))
         {
@@ -718,9 +1182,24 @@ sealed class StatusService
             {
                 foreach (var file in Directory.EnumerateFiles(brain, "transcript.jsonl", SearchOption.AllDirectories))
                 {
-                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
-                        .ToUnixTimeMilliseconds() / 1000.0;
+                    double mtime;
+                    try
+                    {
+                        mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
+                            .ToUnixTimeMilliseconds() / 1000.0;
+                    }
+                    catch { continue; }
                     if (mtime > lastMtime) lastMtime = mtime;
+                    if (now - mtime >= IdleThreshold) continue;
+
+                    var parsed = ParseAntigravityTranscript(file, mtime, now, out var delayMs);
+                    if (parsed.HasValue)
+                    {
+                        var convId = Path.GetFileName(Path.GetDirectoryName(file)) ?? file;
+                        _geminiTranscriptStates[convId] = parsed.Value;
+                        if (delayMs.HasValue && (!pendingApprovalDelayMs.HasValue || delayMs.Value < pendingApprovalDelayMs.Value))
+                            pendingApprovalDelayMs = delayMs;
+                    }
                 }
             }
             catch
@@ -728,11 +1207,113 @@ sealed class StatusService
                 // a partial scan is enough for working/idle
             }
         }
+        if (pendingApprovalDelayMs.HasValue)
+            ScheduleDelayedRecheck((int)Math.Ceiling(pendingApprovalDelayMs.Value));
+
         return new GeminiStatus
         {
             TokensToday = 0,
             NeedsInput = false,
             Status = StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9),
         };
+    }
+
+    static (AgentEvent Event, AttentionKind Attention)? ParseAntigravityTranscript(
+        string path, double fileMtime, double now, out double? approvalDelayMs)
+    {
+        approvalDelayMs = null;
+        var lines = ReadLines(path);
+        if (lines == null || lines.Length == 0) return null;
+
+        string lastStepType = null;
+        double lastStepAt = fileMtime;
+        int lastToolCallCount = 0;
+        bool lastHasQuestionTool = false;
+        bool lastHasBypassSandbox = false;
+        int genericAfter = 0;
+        bool hadRequestFeedbackInTurn = false;
+
+        foreach (var line in lines)
+        {
+            JsonDocument doc;
+            try { doc = JsonDocument.Parse(line); } catch { continue; }
+            using (doc)
+            {
+                var root = doc.RootElement;
+                var type = StringVal(root, "type");
+                if (string.IsNullOrEmpty(type)) continue;
+                var at = ParseIso(StringVal(root, "created_at")) ?? fileMtime;
+                if (type == "GENERIC")
+                {
+                    genericAfter++;
+                    continue;
+                }
+                if (type == "USER_INPUT")
+                    hadRequestFeedbackInTurn = false;
+
+                lastStepType = type;
+                lastStepAt = at;
+                genericAfter = 0;
+                lastToolCallCount = 0;
+                lastHasQuestionTool = false;
+                lastHasBypassSandbox = false;
+
+                if (TryProp(root, "tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                {
+                    lastToolCallCount = calls.GetArrayLength();
+                    foreach (var call in calls.EnumerateArray())
+                    {
+                        var name = StringVal(call, "name");
+                        if (IsQuestionTool(name)) lastHasQuestionTool = true;
+                        if (TryProp(call, "args", out var args))
+                        {
+                            if (string.Equals(name, "run_command", StringComparison.OrdinalIgnoreCase)
+                                && IsTrueFlag(args, "BypassSandbox"))
+                                lastHasBypassSandbox = true;
+                            if (name is "write_file" or "edit_file"
+                                && TryProp(args, "ArtifactMetadata", out var meta)
+                                && IsTrueFlag(meta, "RequestFeedback"))
+                                hadRequestFeedbackInTurn = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lastStepType == null) return null;
+
+        if (lastStepType == "USER_INPUT")
+        {
+            var st = now - lastStepAt < PromptGrace ? "working" : "idle";
+            return (new AgentEvent(st, lastStepAt), AttentionKind.None);
+        }
+
+        if (lastToolCallCount > 0)
+        {
+            if (genericAfter < lastToolCallCount)
+            {
+                if (lastHasQuestionTool && now - lastStepAt < NeedsInputTTL)
+                    return (new AgentEvent("working", lastStepAt, false, true), AttentionKind.Question);
+                if (lastHasBypassSandbox && now - lastStepAt < NeedsInputTTL)
+                {
+                    var elapsed = now - lastStepAt;
+                    if (elapsed >= AntigravityApprovalDelaySec)
+                        return (new AgentEvent("working", lastStepAt, false, true), AttentionKind.Approval);
+                    approvalDelayMs = (AntigravityApprovalDelaySec - elapsed) * 1000.0 + 50.0;
+                }
+                var st = now - lastStepAt < WorkingEventTTL ? "working" : "idle";
+                return (new AgentEvent(st, lastStepAt, false, true), AttentionKind.None);
+            }
+            else
+            {
+                var st = now - lastStepAt < PostToolGrace ? "working" : "idle";
+                return (new AgentEvent(st, lastStepAt, true, false), AttentionKind.None);
+            }
+        }
+
+        // Model response with no tool calls: turn finished.
+        var attn = hadRequestFeedbackInTurn && now - lastStepAt < NeedsInputTTL
+            ? AttentionKind.Approval : AttentionKind.None;
+        return (new AgentEvent("idle", lastStepAt), attn);
     }
 }

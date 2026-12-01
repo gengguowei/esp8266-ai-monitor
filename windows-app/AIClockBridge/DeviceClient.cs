@@ -18,6 +18,7 @@ class DeviceInfo
     public string Mode = "auto";       // configured: auto | claude | codex | stock | up
     public string Effective = "auto";
     public string Showing = "";
+    public string Attention = "";      // "" | "approval" | "question"
     public string Firmware = "";
     public bool SupportsUp => !Version.TryParse(Firmware, out var version) || version >= new Version(0, 4, 17);
     public string Transport = "WiFi";
@@ -129,6 +130,7 @@ static class DeviceClient
                 SpriteRev = Int(root, "sprite_rev"),
                 Brightness = Int(root, "brightness", 100),
                 Showing = Str(root, "showing"),
+                Attention = Str(root, "attention"),
                 Firmware = Str(root, "fw"),
             };
             info.Effective = Str(root, "effective", info.Mode);
@@ -189,6 +191,26 @@ static class DeviceClient
         if (Serial?.TrySendCommand(new() { ["screen_on"] = on }) == true)
             return Task.CompletedTask;
         return PostForm("api/screen", new() { ["on"] = on ? "1" : "0" });
+    }
+
+    /// Best-effort instant push over WiFi when USB is not linked so alerts
+    /// appear and clear immediately without waiting for the 5s poll cadence.
+    public static async Task PushStatusOverWifi(byte[] statusJson)
+    {
+        if (UsbConnected || statusJson == null || statusJson.Length == 0) return;
+        var b = BaseUrl;
+        if (b == null) return;
+        try
+        {
+            using var content = new ByteArrayContent(statusJson);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await Http.PostAsync(new Uri(b, "api/status"), content, cts.Token);
+        }
+        catch
+        {
+            // device offline or older firmware without /api/status: next 5s poll catches up
+        }
     }
 
     /// POST /sprite/{claude|codex}  multipart GIF upload — the device decodes

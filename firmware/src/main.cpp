@@ -68,8 +68,14 @@ const int RING_MARGIN = 4;      // inset from screen edge
 const int RING_THICKNESS = 10;  // ring bar thickness
 const unsigned long ANIM_INTERVAL_MS = 120;  // sprite frame advance
 const unsigned long FLASH_INTERVAL_MS = 400; // "urgent" flash speed
+const unsigned long ALERT_FLASH_INTERVAL_MS = 180; // approval/question fast strobe
+const unsigned long ALERT_ROTATE_MS = 3000;        // rotate tied alerting apps
 const unsigned long SWITCH_IDLE_MS = 12000;  // neither working: alternate slow
 const unsigned long UP_IDLE_MS = 12000;      // auto mode: how long the UP slot holds
+const int ALERT_OUTER_THICK = 7, ALERT_INNER_THICK = 7; // total 14px (0..13)
+const uint16_t COLOR_ELEC_BLUE = 0x021F;
+
+enum AttentionKind { ATTN_NONE = 0, ATTN_APPROVAL = 1, ATTN_QUESTION = 2 };
 // A working/idle flip only counts once it has held this long. The bridge polls
 // every 5s, so a change has to survive into a second poll before it can move
 // the screen - single-poll blips between turns no longer bounce the pet.
@@ -162,6 +168,7 @@ struct ClaudeStatus {
   int sevenDayResetMin = -1; // minutes until the credit window resets
   bool periodMonthly = false; // Grok credit window is monthly rather than weekly
   bool needsInput = false; // waiting on a permission/approval prompt
+  AttentionKind attention = ATTN_NONE;
 };
 
 struct CodexStatus {
@@ -172,6 +179,7 @@ struct CodexStatus {
   float weeklyPct = -1;
   int weeklyResetMin = -1;
   bool needsInput = false;
+  AttentionKind attention = ATTN_NONE;
 };
 
 // Same two windows as Codex: 5h in primary_*, weekly in weekly_*.
@@ -183,6 +191,7 @@ struct GeminiStatus {
   float weeklyPct = -1;
   int weeklyResetMin = -1;
   bool needsInput = false;
+  AttentionKind attention = ATTN_NONE;
 };
 
 ClaudeStatus claudeStatus;
@@ -201,17 +210,24 @@ bool webServerStarted = false; // deferred: port 80 clashes with the portal
 
 int brightness = BRIGHTNESS_DEFAULT; // persisted user level, 0-100
 bool screenPowerOn = true;            // transient host lock/suspend state
+bool attentionBoost = false;          // transient 100% backlight during approval/question
 
 void applyBrightness() {
   // analogWriteRange(100) is set in setup(), so the duty value is just the
   // inverted percentage (active LOW: 0 duty = always LOW = full on).
-  int outputBrightness = screenPowerOn ? brightness : 0;
+  int outputBrightness = attentionBoost ? 100 : (screenPowerOn ? brightness : 0);
   analogWrite(TFT_BL, 100 - outputBrightness);
 }
 
 void setScreenPower(bool on) {
   if (screenPowerOn == on) return;
   screenPowerOn = on;
+  applyBrightness();
+}
+
+void setAttentionBoost(bool boost) {
+  if (attentionBoost == boost) return;
+  attentionBoost = boost;
   applyBrightness();
 }
 
@@ -358,12 +374,22 @@ bool bridgeStale() {
   return (millis() - lastSuccessMs) >= 2UL * BRIDGE_POLL_INTERVAL_MS;
 }
 
+AttentionKind appAttention(ActiveApp app) {
+  if (app == APP_CODEX) return codexStatus.attention;
+  if (app == APP_GEMINI) return geminiStatus.attention;
+  return claudeStatus.attention;
+}
+
+AttentionKind currentAppAttention() { return appAttention(currentApp); }
+
+bool anyAppNeedsInput() {
+  return claudeStatus.needsInput || codexStatus.needsInput || geminiStatus.needsInput;
+}
+
 // True when the app currently on screen is waiting on a permission/approval
-// prompt — drives the red "look now, act" border flash.
+// prompt — drives the strong border flash.
 bool currentAppNeedsInput() {
-  if (currentApp == APP_CODEX) return codexStatus.needsInput;
-  if (currentApp == APP_GEMINI) return geminiStatus.needsInput;
-  return claudeStatus.needsInput;
+  return currentAppAttention() != ATTN_NONE;
 }
 
 // Working vs idle is now conveyed by the sprite animation itself (moving vs
@@ -380,16 +406,23 @@ uint16_t currentStatusColor() {
 float ringLastPct = -1000;
 uint16_t ringLastColor = 1;
 
-// Paints the full square border in one color (all four sides), used for the
-// attention flash so the whole edge blinks, not just the filled quota arc.
-void drawFullBorder(uint16_t color) {
+void drawRectBand(int inset, int thick, uint16_t color) {
+  int side = SCREEN_W - 2 * inset;
+  if (side <= 0 || thick <= 0) return;
+  tft.fillRect(inset, inset, side, thick, color);                               // top
+  tft.fillRect(inset, SCREEN_H - inset - thick, side, thick, color);             // bottom
+  tft.fillRect(inset, inset, thick, side, color);                               // left
+  tft.fillRect(SCREEN_W - inset - thick, inset, thick, side, color);             // right
+}
+
+// 14px dual-band thickened border (0..13) counter-alternating every 180ms:
+// approval = Red <-> Yellow, question = Cyan <-> Electric Blue.
+void drawAlertBorder(AttentionKind kind, bool phase) {
   ringLastPct = -1000; // ring got painted over; next ring draw must repaint
-  int x0 = RING_MARGIN, y0 = RING_MARGIN;
-  int side = SCREEN_W - 2 * RING_MARGIN;
-  tft.fillRect(x0, y0, side, RING_THICKNESS, color);                              // top
-  tft.fillRect(x0, SCREEN_H - RING_MARGIN - RING_THICKNESS, side, RING_THICKNESS, color); // bottom
-  tft.fillRect(x0, y0, RING_THICKNESS, side, color);                              // left
-  tft.fillRect(SCREEN_W - RING_MARGIN - RING_THICKNESS, y0, RING_THICKNESS, side, color); // right
+  uint16_t c1 = (kind == ATTN_QUESTION) ? TFT_CYAN : TFT_RED;
+  uint16_t c2 = (kind == ATTN_QUESTION) ? COLOR_ELEC_BLUE : TFT_YELLOW;
+  drawRectBand(0, ALERT_OUTER_THICK, phase ? c1 : c2);
+  drawRectBand(ALERT_OUTER_THICK, ALERT_INNER_THICK, phase ? c2 : c1);
 }
 
 // Square progress ring hugging the screen edge. `pct` of the perimeter
@@ -651,6 +684,21 @@ void drawTinyBoldText(const String &s, int cx, int y, uint16_t color) {
   }
 }
 
+void drawAttentionPrompt(AttentionKind kind) {
+  lastQuota5h = "";
+  lastQuotaWk = "";
+  const int inner = ALERT_OUTER_THICK + ALERT_INNER_THICK;
+  tft.fillRect(inner, QUOTA_LABEL_Y - 1, SCREEN_W - 2 * inner,
+               QUOTA_VALUE_Y + 23 - (QUOTA_LABEL_Y - 1), TFT_BLACK);
+  if (kind == ATTN_QUESTION) {
+    drawSqTextC("ASKING YOU", 120, QUOTA_LABEL_Y, 2, 2, TFT_WHITE);
+    drawDotTextC("QUESTION?", 120, QUOTA_VALUE_Y, 3, 1, TFT_CYAN);
+  } else {
+    drawSqTextC("ACT NOW", 120, QUOTA_LABEL_Y, 2, 2, TFT_WHITE);
+    drawDotTextC("APPROVE!", 120, QUOTA_VALUE_Y, 3, 1, TFT_YELLOW);
+  }
+}
+
 void drawQuotaText(float hourPct, float weekPct, bool force, const char *singleLabel = "Wk", bool forceSingle = false) {
   // Codex dropped the 5h window (2026-07): the bridge then sends
   // primary_pct=null, so collapse to a single centered column.
@@ -732,6 +780,7 @@ int currentWeekResetMin() {
 }
 
 CdType desiredCountdown() {
+  if (currentAppAttention() != ATTN_NONE) return CD_NONE;
   if (currentWeekPct() >= 99.9f && currentWeekResetMin() >= 0) return CD_WEEK;
   if (currentHourPct() >= 99.9f && currentHourResetMin() >= 0) return CD_5H;
   return CD_NONE;
@@ -877,17 +926,27 @@ float claudeRingPct() {
 
 const char *grokQuotaLabel() { return claudeStatus.periodMonthly ? "Mo" : "Wk"; }
 
+AttentionKind lastDrawnAttention = ATTN_NONE;
+
 // Redraws whichever app is currently active, full screen: quota ring +
 // sprite (or the reset countdown while the 5h window is exhausted).
 // Full clear + repaint - only for real transitions (app switch, mode return,
-// sprite change); steady-state data updates go through refreshActiveApp().
+// sprite change, attention enter/exit); steady-state updates go through refreshActiveApp().
 void drawActiveApp() {
   tft.fillScreen(TFT_BLACK);
   ringLastPct = -1000; // screen was cleared: force the ring repaint
+  lastDrawnAttention = currentAppAttention();
   showingCd = desiredCountdown();
   if (showingCd != CD_NONE) syncCountdownDeadline();
   else cdDeadlineMs = 0;
-  if (currentApp == APP_CLAUDE) {
+
+  if (lastDrawnAttention != ATTN_NONE) {
+    drawAlertBorder(lastDrawnAttention, flashOn);
+    if (currentApp == APP_CLAUDE) drawClaudeSprite(claudeFrame);
+    else if (currentApp == APP_GEMINI) drawGeminiSprite(geminiFrame);
+    else drawCodexSprite(codexFrame);
+    drawAttentionPrompt(lastDrawnAttention);
+  } else if (currentApp == APP_CLAUDE) {
     drawSquareRing(claudeRingPct(), currentStatusColor());
     if (showingCd == CD_NONE) drawClaudeSprite(claudeFrame);
     drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, true, grokQuotaLabel(), claudeStatus.fiveHourPct < 0);
@@ -908,8 +967,12 @@ void drawActiveApp() {
 // In-place refresh after a bridge poll: ring repaint + only the text that
 // actually changed. No fillScreen, so the 5s poll doesn't blank the screen.
 void refreshActiveApp() {
-  if (desiredCountdown() != showingCd) { // pet <-> countdown (or 5h <-> weekly) swap
+  if (currentAppAttention() != lastDrawnAttention || desiredCountdown() != showingCd) {
     drawActiveApp();
+    return;
+  }
+  if (lastDrawnAttention != ATTN_NONE) {
+    drawResetDays(false);
     return;
   }
   if (currentApp == APP_CLAUDE) {
@@ -968,8 +1031,9 @@ bool debouncedWorking(WorkFilter &f, bool raw, unsigned long now) {
 }
 
 // Who gets the screen:
+//   - any approval/question prompt   -> highest priority (approval > question),
+//                                       preempts pinned modes & rotates ties
 //   - display mode pinned            -> that app, always
-//   - exactly one needs-input prompt -> that app, immediately
 //   - exactly one app working        -> that app, once the status has settled
 //   - several working                -> keep the current app while it is one of them
 //   - none working                   -> rotate slowly; in auto mode the cycle is
@@ -985,12 +1049,35 @@ bool updateActiveApp() {
   bool codexWorking = debouncedWorking(codexWork, codexStatus.status == "working", now);
   bool geminiWorking = debouncedWorking(geminiWork, geminiStatus.status == "working", now);
   bool working[3] = {claudeWorking, codexWorking, geminiWorking};
-  bool attention[3] = {claudeStatus.needsInput, codexStatus.needsInput, geminiStatus.needsInput};
+  AttentionKind attn[3] = {claudeStatus.attention, codexStatus.attention, geminiStatus.attention};
   ActiveApp apps[3] = {APP_CLAUDE, APP_CODEX, APP_GEMINI};
   int workCount = (claudeWorking ? 1 : 0) + (codexWorking ? 1 : 0) + (geminiWorking ? 1 : 0);
-  int needCount = (attention[0] ? 1 : 0) + (attention[1] ? 1 : 0) + (attention[2] ? 1 : 0);
 
-  if (displayMode == MODE_CLAUDE) {
+  AttentionKind topAttn = ATTN_NONE;
+  for (int i = 0; i < 3; i++) {
+    if (attn[i] == ATTN_APPROVAL) { topAttn = ATTN_APPROVAL; break; }
+    if (attn[i] == ATTN_QUESTION) topAttn = ATTN_QUESTION;
+  }
+
+  if (topAttn != ATTN_NONE) {
+    upTurn = false;
+    int topCount = 0;
+    for (int i = 0; i < 3; i++)
+      if (attn[i] == topAttn) topCount++;
+    if (topCount == 1) {
+      for (int i = 0; i < 3; i++)
+        if (attn[i] == topAttn) { desired = apps[i]; break; }
+    } else if (appAttention(currentApp) != topAttn) {
+      for (int i = 0; i < 3; i++)
+        if (attn[i] == topAttn) { desired = apps[i]; break; }
+    } else if (now - lastSwitchMs >= ALERT_ROTATE_MS) {
+      int curIdx = currentApp == APP_CODEX ? 1 : currentApp == APP_GEMINI ? 2 : 0;
+      for (int step = 1; step <= 3; step++) {
+        int idx = (curIdx + step) % 3;
+        if (attn[idx] == topAttn) { desired = apps[idx]; break; }
+      }
+    }
+  } else if (displayMode == MODE_CLAUDE) {
     desired = APP_CLAUDE;
     upTurn = false;
   } else if (displayMode == MODE_CODEX) {
@@ -998,10 +1085,6 @@ bool updateActiveApp() {
     upTurn = false;
   } else if (displayMode == MODE_GEMINI) {
     desired = APP_GEMINI;
-    upTurn = false;
-  } else if (needCount == 1) {
-    for (int i = 0; i < 3; i++)
-      if (attention[i]) desired = apps[i];
     upTurn = false;
   } else if (now - lastSwitchMs < MIN_HOLD_MS) {
     return false; // just switched - let the current app hold the screen
@@ -1020,9 +1103,7 @@ bool updateActiveApp() {
     }
   } else if (now - lastSwitchMs >= (upTurn ? UP_IDLE_MS : SWITCH_IDLE_MS)) {
     lastSwitchMs = now;
-    // Several prompts fall through to here too: keep alternating between the
-    // assistants and never hide a prompt behind the UP page.
-    bool upAllowed = displayMode == MODE_AUTO && needCount == 0;
+    bool upAllowed = displayMode == MODE_AUTO;
     if (upTurn) {
       upTurn = false;
       desired = APP_CLAUDE;
@@ -1231,6 +1312,19 @@ void setupWiFi() {
   Serial.printf("[wifi] bridge host = '%s'\n", bridgeHost.c_str());
 }
 
+AttentionKind parseAttention(JsonObject obj) {
+  bool ni = obj["needs_input"] | false;
+  if (!ni) return ATTN_NONE;
+  const char *att = obj["attention"] | "";
+  if (strcmp(att, "question") == 0) return ATTN_QUESTION;
+  return ATTN_APPROVAL;
+}
+
+AttentionKind prevAppAttn[3] = {ATTN_NONE, ATTN_NONE, ATTN_NONE};
+bool wasAnyAlert = false;
+ActiveApp savedAppBeforeAlert = APP_CLAUDE;
+bool savedUpTurnBeforeAlert = false;
+
 bool parseStatusJson(const String &payload) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload);
@@ -1267,7 +1361,8 @@ bool parseStatusJson(const String &payload) {
     claudeStatus.fiveHourResetMin = c["five_hour_reset_min"] | -1;
     claudeStatus.sevenDayPct = c["seven_day_pct"] | -1.0;
     claudeStatus.sevenDayResetMin = c["seven_day_reset_min"] | -1;
-    claudeStatus.needsInput = c["needs_input"] | false;
+    claudeStatus.attention = parseAttention(c);
+    claudeStatus.needsInput = claudeStatus.attention != ATTN_NONE;
     const char *period = c["period"] | "week";
     claudeStatus.periodMonthly = strcmp(period, "month") == 0;
   }
@@ -1280,7 +1375,8 @@ bool parseStatusJson(const String &payload) {
     geminiStatus.primaryResetMin = g["primary_reset_min"] | -1;
     geminiStatus.weeklyPct = g["weekly_pct"] | -1.0;
     geminiStatus.weeklyResetMin = g["weekly_reset_min"] | -1;
-    geminiStatus.needsInput = g["needs_input"] | false;
+    geminiStatus.attention = parseAttention(g);
+    geminiStatus.needsInput = geminiStatus.attention != ATTN_NONE;
   }
 
   JsonObject x = doc["codex"];
@@ -1291,8 +1387,43 @@ bool parseStatusJson(const String &payload) {
     codexStatus.primaryResetMin = x["primary_reset_min"] | -1;
     codexStatus.weeklyPct = x["weekly_pct"] | -1.0;
     codexStatus.weeklyResetMin = x["weekly_reset_min"] | -1;
-    codexStatus.needsInput = x["needs_input"] | false;
+    codexStatus.attention = parseAttention(x);
+    codexStatus.needsInput = codexStatus.attention != ATTN_NONE;
   }
+
+  // Seed WorkFilter immediately when an alert clears into "working" so
+  // auto mode keeps the resumed assistant on screen instead of bouncing for 8s.
+  unsigned long nowMs = millis();
+  AttentionKind newAttn[3] = {claudeStatus.attention, codexStatus.attention, geminiStatus.attention};
+  bool workingNow[3] = {claudeStatus.status == "working", codexStatus.status == "working", geminiStatus.status == "working"};
+  WorkFilter *filters[3] = {&claudeWork, &codexWork, &geminiWork};
+  ActiveApp apps[3] = {APP_CLAUDE, APP_CODEX, APP_GEMINI};
+  for (int i = 0; i < 3; i++) {
+    if (prevAppAttn[i] != ATTN_NONE && newAttn[i] == ATTN_NONE && workingNow[i]) {
+      filters[i]->primed = true;
+      filters[i]->stable = true;
+      filters[i]->pending = true;
+      filters[i]->changedMs = nowMs;
+      if (displayMode == MODE_AUTO) {
+        savedAppBeforeAlert = apps[i];
+        savedUpTurnBeforeAlert = false;
+      }
+    }
+    prevAppAttn[i] = newAttn[i];
+  }
+
+  bool nowAlert = anyAppNeedsInput();
+  if (nowAlert && !wasAnyAlert) {
+    savedAppBeforeAlert = currentApp;
+    savedUpTurnBeforeAlert = upTurn;
+    wasAnyAlert = true;
+  } else if (!nowAlert && wasAnyAlert) {
+    wasAnyAlert = false;
+    currentApp = savedAppBeforeAlert;
+    upTurn = savedUpTurnBeforeAlert;
+    lastSwitchMs = nowMs;
+  }
+  setAttentionBoost(nowAlert);
   return true;
 }
 
@@ -1312,6 +1443,7 @@ bool mainlandMarketOpen() {
 }
 
 DisplayMode effectiveMode() {
+  if (anyAppNeedsInput()) return MODE_AUTO;
   if (displayMode != MODE_AUTO) return displayMode;
   unsigned long now = millis();
   bool claudeWorking = debouncedWorking(claudeWork, claudeStatus.status == "working", now);
@@ -1394,6 +1526,8 @@ void fillDeviceInfo(JsonDocument &doc) {
   doc["mode"] = displayModeName(displayMode);
   doc["effective"] = displayModeName(effectiveMode());
   doc["showing"] = currentApp == APP_CODEX ? "codex" : currentApp == APP_GEMINI ? "gemini" : "claude";
+  AttentionKind ca = currentAppAttention();
+  doc["attention"] = ca == ATTN_APPROVAL ? "approval" : ca == ATTN_QUESTION ? "question" : "";
   doc["last_update_s"] = everPolled ? (long)((millis() - lastSuccessMs) / 1000) : -1;
   doc["sprite_rev"] = spriteRev;
   doc["brightness"] = brightness;
@@ -1780,6 +1914,24 @@ void handleApiBridge() {
   lastPollMs = 0; // poll the new bridge on the next loop tick
 }
 
+void handleApiStatus() {
+  String payload = webServer.arg("plain");
+  if (payload.length() == 0 || !parseStatusJson(payload)) {
+    webServer.send(400, "text/plain", "bad json");
+    return;
+  }
+  lastSuccessMs = millis();
+  everPolled = true;
+  lastPollMs = lastSuccessMs;
+  showMainUiIfNeeded();
+  DisplayMode eff = effectiveMode();
+  if (eff != MODE_STOCK && eff != MODE_UP && eff == lastEffectiveMode) {
+    if (updateActiveApp()) drawActiveApp();
+    else refreshActiveApp();
+  }
+  webServer.send(200, "text/plain", "ok");
+}
+
 // Streams the animation currently in use for a slot, in the same wire format
 // as the custom .bin: [1 byte frame count][RGB565 frames...]. Lets the Mac
 // app mirror exactly what the device is showing (custom upload or built-in).
@@ -2066,6 +2218,7 @@ void setupWebServer() {
   webServer.on("/api/bridge", HTTP_POST, handleApiBridge);
   webServer.on("/api/brightness", HTTP_POST, handleApiBrightness);
   webServer.on("/api/screen", HTTP_POST, handleApiScreen);
+  webServer.on("/api/status", HTTP_POST, handleApiStatus);
   webServer.on("/sprite/claude/reset", HTTP_POST, []() { handleSpriteReset(APP_CLAUDE); });
   webServer.on("/sprite/codex/reset", HTTP_POST, []() { handleSpriteReset(APP_CODEX); });
   webServer.on("/sprite/gemini/reset", HTTP_POST, []() { handleSpriteReset(APP_GEMINI); });
@@ -2203,17 +2356,16 @@ void loop() {
       drawCountdown(false);
     }
 
-    // "urgent" flash toggle (independent, faster cadence)
-    if (nowMs - lastFlashMs >= FLASH_INTERVAL_MS) {
+    // "urgent" flash toggle (faster 180ms strobe on approval/question)
+    unsigned long flashPeriod = (!bridgeStale() && currentAppAttention() != ATTN_NONE)
+                                    ? ALERT_FLASH_INTERVAL_MS : FLASH_INTERVAL_MS;
+    if (nowMs - lastFlashMs >= flashPeriod) {
       lastFlashMs = nowMs;
       flashOn = !flashOn;
       if (bridgeStale()) {
         redrawRingOnly();
-      } else if (currentAppNeedsInput()) {
-        // approval needed: blink the whole border red, restore the quota ring
-        // on the off-phase so it doesn't erase the normal chrome permanently
-        if (flashOn) drawFullBorder(TFT_RED);
-        else redrawRingOnly();
+      } else if (currentAppAttention() != ATTN_NONE) {
+        drawAlertBorder(currentAppAttention(), flashOn);
       }
     }
 

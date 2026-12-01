@@ -44,6 +44,8 @@ sealed class SerialLink : IDisposable
     readonly object _stateLock = new();
     readonly List<byte> _rx = new();
     readonly CancellationTokenSource _stop = new();
+    readonly SemaphoreSlim _wake = new(0, 1);
+    volatile bool _urgentStatus;
 
     SerialPort _port;
     Task _worker;
@@ -71,6 +73,12 @@ sealed class SerialLink : IDisposable
 
     public void Start() => _worker ??= Task.Run(Run);
 
+    public void NotifyUrgentStatus()
+    {
+        _urgentStatus = true;
+        try { _wake.Release(); } catch (SemaphoreFullException) { }
+    }
+
     public bool TryGetInfo(out DeviceInfo info)
     {
         lock (_stateLock)
@@ -97,7 +105,7 @@ sealed class SerialLink : IDisposable
             try
             {
                 Tick();
-                await Task.Delay(150, _stop.Token);
+                await _wake.WaitAsync(150, _stop.Token);
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested)
             {
@@ -145,6 +153,15 @@ sealed class SerialLink : IDisposable
         // Auto mode rotates the UP page in while idle (firmware 0.4.20+), so
         // keep its data warm then too. Activate() still honours every gate.
         if (_deviceInfo is { Effective: "up" } or { Mode: "auto" }) _ = _upMonitor.Activate();
+
+        var urgent = _urgentStatus;
+        _urgentStatus = false;
+        if (urgent)
+        {
+            _lastStatusAt = now;
+            SendFrame("#STATUS ", _service.Snapshot().ToJson());
+            return;
+        }
 
         if (now - _lastStatusAt >= StatusInterval)
         {

@@ -66,7 +66,7 @@ static class Program
         // from under an existing Run entry. Repoint it at this build.
         AutoStart.SelfHeal();
 
-        var service = new StatusService();
+        using var service = new StatusService();
         var usage = new UsageFetcher();
         service.Usage = usage;
         var stockMonitor = new StockMonitor();
@@ -81,6 +81,15 @@ static class Program
         using var serialLink = new SerialLink(service, stockMonitor, upMonitor);
         DeviceClient.Serial = serialLink;
         serialLink.Start();
+
+        AgentHooks.RefreshIfInstalled(Port);
+        service.OnUrgentChange = () =>
+        {
+            serialLink.NotifyUrgentStatus();
+            if (!serialLink.IsLinked)
+                _ = DeviceClient.PushStatusOverWifi(service.Snapshot().ToJson());
+        };
+        service.StartWatchers();
 
         var server = new MiniHttpServer(Port,
             routes: new()
@@ -97,6 +106,9 @@ static class Program
             },
             postRoutes: new()
             {
+                ["/hook/codex"] = body => service.IngestHookPayload("codex", body),
+                ["/hook/grok"] = body => service.IngestHookPayload("grok", body),
+                ["/hook/gemini"] = body => service.IngestHookPayload("gemini", body),
                 // Grok / Codex hooks push lifecycle events here:
                 // curl -d '{"agent":"grok","event":"PreToolUse"}' http://127.0.0.1:8765/event
                 ["/event"] = body =>
@@ -117,7 +129,14 @@ static class Program
                             string sessionId = null;
                             if (root.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String)
                                 sessionId = sid.GetString();
-                            service.RecordEvent(agent.GetString(), ev.GetString(), message, sessionId);
+                            string toolName = null;
+                            if (root.TryGetProperty("tool_name", out var tn) && tn.ValueKind == JsonValueKind.String)
+                                toolName = tn.GetString();
+                            bool? requiresApproval = null;
+                            if (root.TryGetProperty("requires_approval", out var ra)
+                                && (ra.ValueKind == JsonValueKind.True || ra.ValueKind == JsonValueKind.False))
+                                requiresApproval = ra.GetBoolean();
+                            service.RecordEvent(agent.GetString(), ev.GetString(), message, sessionId, toolName, requiresApproval);
                             return Encoding.UTF8.GetBytes("{\"ok\":true}");
                         }
                     }
@@ -127,7 +146,8 @@ static class Program
                     }
                     return Encoding.UTF8.GetBytes("{\"ok\":false}");
                 },
-            });
+            },
+            allowPost: (_, ip) => ip is "127.0.0.1" or "::1");
         // Passive discovery: the clock polls us, so its source IP identifies it.
         // Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
         // outright when no device is configured yet.

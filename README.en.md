@@ -21,13 +21,13 @@
   <img src="docs/images/hero.jpg" width="640" alt="AI Mac Mini Display">
 </p>
 
-A retro mini-TV with a 240×240 screen that sits on your desk showing **what Claude Code / Codex CLI are doing right now and how much quota you have left**. No API key needed: everything comes from the CLI credentials and session logs already on your machine, sent by the companion bridge over USB (preferred on Windows) or the local network.
+A retro mini-TV with a 240×240 screen that sits on your desk showing **what Grok Build / Codex CLI / Antigravity (Gemini) are doing right now and how much quota you have left**. No API key needed: everything comes from the CLI/IDE credentials, hooks, and session logs already on your machine, sent by the companion bridge over USB (preferred on Windows) or the local network.
 
 ## Features
 
 | | |
 |---|---|
-| <img src="docs/images/feature1.jpg" width="360" alt="AI status"> | **AI status & quota**<br>Pet is walking = the AI is working. A square progress ring plus large digits show your real 5-hour / weekly quota usage; when a window is used up the pet becomes a reset countdown, and the border flashes red when the AI is waiting for your approval. |
+| <img src="docs/images/feature1.jpg" width="360" alt="AI status"> | **AI status & quota**<br>Pet is walking = the AI is working. A square progress ring plus large digits show your real 5-hour / weekly (or monthly) quota usage; when a window is used up the pet becomes a reset countdown. When an agent waits for your approval or input, the screen preempts any page and boosts backlight to 100%: **approval** strobes a 14px red/yellow border (`ACT NOW / APPROVE!`), **question** strobes cyan/blue (`ASKING YOU / QUESTION?`), and automatically restores the previous state afterward. |
 | <img src="docs/images/feature3.jpg" width="360" alt="Swappable pets"> | **Swappable pets**<br>Built-in [petdex.dev](https://petdex.dev) gallery with 3300+ open-source pets, or upload any GIF — decoded on the board itself, no reflashing needed. |
 
 ## Getting started
@@ -64,7 +64,7 @@ Daily use is all on the tray icon: **left-click** opens a live mirror of the dev
 ## FAQ
 
 - **Screen border flashing red**: the device can't reach the bridge — check the USB data cable; for WiFi fallback, make sure the app and device are on the same LAN.
-- **Quota shows `-` forever**: no Claude Code / Codex CLI login on this machine, so the bridge has no credentials to read.
+- **Quota shows `-` forever**: no Grok Build / Codex CLI / Antigravity login on this machine, so the bridge has no credentials to read.
 - **Want a different pet**: right-click the tray icon → "Change pet animation…", pick one and upload.
 
 ## Development

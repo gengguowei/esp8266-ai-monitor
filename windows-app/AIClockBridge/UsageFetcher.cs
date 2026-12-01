@@ -136,7 +136,7 @@ sealed class UsageFetcher
         && (lastNoticeAt == null || now - lastNoticeAt.Value >= AuthNoticeInterval);
 
     /// Raised on the UI thread after either provider updates.
-    public Action OnUpdate;
+    public Action OnUpdate { get; set; }
 
     System.Threading.SynchronizationContext _ui;
 

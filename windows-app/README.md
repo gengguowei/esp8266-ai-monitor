@@ -6,26 +6,24 @@
 基础功能与 Mac 版一致，Windows 版另有 UP主页面：
 
 - **左键托盘图标** → ESP8266 屏幕实时镜像（额度环 + 桌宠动画 + 股票页 + UP主页，
-  与设备渲染同一份数据），底部附 自动/Claude/Codex/股票/UP主 快速切换
-- **右键托盘图标** → 控制菜单：Claude/Codex 完整额度（5h/周 + 重置倒计时）、
-  自动查找并配对设备、设置设备地址、屏幕显示模式、petdex 桌宠画廊、恢复默认动画、
-  把本机设为设备桥接、桥接服务地址
+  与设备渲染同一份数据），底部附 自动/Grok/Codex/Gemini/股票/UP主 快速切换
+- **右键托盘图标** → 控制菜单：Grok/Codex/Gemini 完整额度（5h/周或月 + 重置倒计时）、
+  自动查找并配对设备、设置设备地址、屏幕显示模式、启用审批/提问强提示同步、petdex 桌宠画廊、
+  恢复默认动画、把本机设为设备桥接、桥接服务地址
 - **跟随 Windows 锁屏** → 锁定/睡眠时临时关闭设备背光，解锁/恢复时自动点亮；
   不改变用户亮度，掉线重连或设备重启后会从 `/status` 自动校正
 - **USB 优先、WiFi 回退**：自动识别 CH340/CP210x 串口，通过 USB 推送状态、
   股票数据、中文名称和 UP主页面；USB 拔出或链路超时后，固件自动恢复局域网 HTTP 轮询
 - 本地 HTTP 服务 `0.0.0.0:8765`：`/status`、`/stock`、`/up`、
-  `/stock/names.raw`、`/up/screen.raw`、`POST /event`（Claude Code / Codex hooks 秒级状态推送）
-- 数据来源同 Mac 版：`%USERPROFILE%\.claude\projects` / `%USERPROFILE%\.codex\sessions`
-  的 JSONL 日志 + 各自官方用量接口（凭据读
-  `%USERPROFILE%\.claude\.credentials.json` 和 `%USERPROFILE%\.codex\auth.json`，
-  token 只发给各自官方 API）
-- Claude access token 到期前 90 秒会进行一次兜底刷新并原子写回凭据；Claude CLI
-  自身的提前刷新仍然优先，刷新失败后 15 分钟内不会重复请求
-- **Claude 桌面版无需安装 CLI**：优先读取桌面版额度历史；托盘显示采样时间，
-  超过 35 分钟标记过期，镜像和固件不再使用过期额度。没有桌面缓存才回退到 CLI OAuth。
-  桌面额度是本地文件，**每 60 秒重读一次**，打开托盘菜单和点「刷新」也一定重读；
-  走网络的额度接口（Codex、无桌面版时的 Claude OAuth）仍是 120 秒一次，不受影响
+  `/stock/names.raw`、`/up/screen.raw`、以及仅限本机回环调用的 `POST /event`、
+  `POST /hook/{codex|grok|gemini}`（Hooks 秒级状态与审批/提问推送）
+- 数据来源：`%USERPROFILE%\.grok\sessions`、`%USERPROFILE%\.codex\sessions`、
+  `%USERPROFILE%\.gemini\antigravity\brain\**\transcript.jsonl` 的会话日志与 Hook 事件 +
+  各自官方用量接口（凭据读 `%USERPROFILE%\.grok\auth.json`、`%USERPROFILE%\.codex\auth.json`
+  和 Windows 凭据管理器 `gemini:antigravity`，token 只发给各自官方 API）
+- 凭据续票：Grok（OIDC refresh_token 提前 90 秒主动续票）、Codex（401/403 被动 refresh_token
+  原子写回与并发轮换防护）、Gemini（Credential Manager + OAuth 续票，需配置客户端参数）均支持自动刷新；
+  失败后在托盘气球提醒用户重新登录
 
 0.5.9 起移除网速功能及网卡、CPU/内存后台采样；配套固件 0.4.18 同步删除该页面。
 
@@ -201,64 +199,24 @@ UP主取数都访问公网，而 Claude 桌面额度可以读取本地缓存。�
 系统代理；0.5.1 起 HttpClient 会在连续 3 次传输层失败后重建并重读代理设置，不必再
 重启程序。日志里搜 `[http:` 能看到重建记录和当时的代理配置。
 
-## Claude 桌面版
+## 三家额度与审批/提问强提示同步
 
-打开并登录 Claude 桌面版后，桥接自动读取 `plan-usage-history.json`，支持：
+在托盘菜单点击 **启用审批/提问强提示同步（Codex / Grok / Antigravity）**，`AgentHooks` 会将轻量转发脚本写入 `%APPDATA%\AIClockBridge\aiclock-hook.cmd`，并幂等合并以下三处配置（修改前自动生成 `.aiclock-*.bak` 备份）：
 
-- **新版 Claude Desktop**：枚举 `%LOCALAPPDATA%\Claude-Data\claude_*\plan-usage-history.json`
+- **Codex CLI**：写入 `%USERPROFILE%\.codex\hooks.json`（含 `PermissionRequest`、`PreToolUse`、`PostToolUse`、`Stop` 等），并在 `%USERPROFILE%\.codex\config.toml` 中开启 `[features] hooks = true`。首次配置后需在 Codex 终端运行一次 `/hooks` 信任新命令。
+- **Grok Build**：写入 `%USERPROFILE%\.grok\hooks\aiclock.json`（含 `PermissionRequest`、`Notification`、`Elicitation`、`PreToolUse`、`PostToolUse` 等）。
+- **Antigravity**：写入 `%USERPROFILE%\.gemini\config\hooks.json` 下的 `aiclock-bridge` 节点（保留其他已有插件/Hook）。`PreToolUse` 固定返回 `{"decision":"allow"}`、`Stop` 返回 `{"decision":"stop"}`，只做被动状态观测，不拦截任何工具调用。
 
-- **MSIX 安装（实际就是这条）**：枚举 `%LOCALAPPDATA%\Packages\*Claude*\LocalCache\Roaming\Claude\plan-usage-history.json`
-- 兜底：`%APPDATA%\Claude\plan-usage-history.json`
+触发强提示后：
+- **审批（`approval`）**：14px 红黄双色快闪 + 底部 `ACT NOW / APPROVE!`；
+- **提问（`question`）**：14px 青蓝双色快闪 + 底部 `ASKING YOU / QUESTION?`；
+- 强提示期间临时拉满 100% 背光并强制抢占股票/UP主/固定页面（审批优先级高于提问），处理完后立即恢复原亮度、原页面或继续播放干活动画。
+- 即使尚未重载 Hook，桥接也会通过三家 `.jsonl` 会话日志与 `FileSystemWatcher` 进行兜底识别（Antigravity 对 `BypassSandbox` / 越权访问采用 `1.2s` 延迟判定，快速自动放行不误报）。
 
-Windows 上官方只提供 MSIX 一种格式（`Add-AppxPackage` 单用户 / `Add-AppxProvisionedPackage`
-全机器，数据路径相同），而 MSIX 应用写 `%APPDATA%\Claude` 会被容器重定向到
-`LocalCache\Roaming\Claude`——所以第二条其实命不中，只是留个兜底。
-
-包目录用**通配枚举而不是写死** `Claude_pzs8sxrjxfjjc`：结尾那串是签名证书主体算出来的
-publisher hash，证书轮换或改包名都会让写死的路径**静默失效**（额度永远是 `-`，日志里没有
-任何线索）。多个目录命中也没关系，读取器本来就取样本最新的那个。
-
-支持历史格式 v1 和 v2；v2 取最新一条组织采样，不跨组织拼接额度。
-该文件是桌面版内部缓存，`fh`/`sd` 分别为 5 小时/7 天已用百分比；它没有重置时间，
-因此不显示重置倒计时。客户端不会读取桌面登录凭据，也不会请求桌面认证接口。
-桌面版关闭后缓存可能停止更新；托盘仍显示历史值和采样时间，35 分钟后设备额度变为未知。
-
-**采样节拍**：实测桌面版每 **15.00 分钟**整点写一条样本（`:11:45 / :26:45 / :41:45 / :56:45`
-这种固定时刻）。托盘显示的「采样时间」是样本自带的时间戳，不是我们读文件的时刻，所以
-**最大显示滞后 ≈ 15 分钟 + ≤60 秒**，这是桌面版的节奏决定的，调我们的轮询间隔改变不了。
-过期阈值必须大于两个采样周期：早先设成 15 分钟（正好等于采样间隔）时，最新样本会在下一条
-写入的同一瞬间被判过期，导致每个周期都有最长一个轮询间隔的时间设备额度变成 `-`。
-桌面版还会每约 4 小时自动更新并重启，期间会漏采，也需要这个余量。
-`dist/diag-desktop-usage.ps1` 可以随时复测这个节拍。
-固件现有的会话进度回退显示仍保持原行为。缓存结构未来若变化，需要更新读取器。
-
-在托盘菜单点击 **启用 Claude 桌面状态同步**，再重新打开 Code 页签的本地会话。
-安装器将状态转发脚本写入 `%APPDATA%\AIClockBridge\claude-status-hook.ps1`，
-合并 Hooks 到 `%USERPROFILE%\.claude\settings.json`（支持 `CLAUDE_CONFIG_DIR`），
-保留已有配置并在写入前备份；重复点击不会重复添加相同 Hook。
-脚本只向 `127.0.0.1:8765/event` 发送事件名、会话 ID 和权限通知类型，
-不会转发提示词、工具参数或会话正文，也不批准或拒绝 Claude 的权限请求。
-桥接未启动时转发最多等待 2 秒，然后正常退出。
-
-状态按会话合并：任一会话工作则显示工作中，任一会话等待审批则显示需要输入；
-会话日志中的 `end_turn` / `stop_sequence` 会校正同一会话漏收的 Stop，
-所有会话空闲时直接结束工作动画；日志文件的后台更新时间不会覆盖明确的结束记录。
-重新启用状态同步后，还会转发 `idle_prompt` 通知作为停止事件的补充。
-状态变化和收到的事件名会写入桥接日志，不记录会话正文。
-一项任务完成不会覆盖另一项任务的工作状态。无日志的桌面会话也可显示空闲。
-工作事件有效期为 10 分钟，等待输入为 5 分钟，空闲为 30 分钟；无后续事件时自动降级，
-因此超过 10 分钟没有事件的长任务可能暂时显示空闲。进程重启后等待下一次 Hook 恢复状态。
-此入口用于 Code 本地会话，不代表普通聊天、Cowork、SSH 或云会话已接入。
-
-如需停用，在 Claude 的 `settings.json` 中仅删除 command 指向
-`claude-status-hook.ps1` 的条目；保留其他 Hooks。
-
-回归验证（不请求额度 API、不修改 Claude 设置）：
+回归验证（不请求额度 API、不修改用户配置）：
 
 ```powershell
 dotnet run --project windows-app/AIClockBridge.Tests -c Release
-# 可选：额外只读检查本机桌面额度缓存，仅输出额度、采样时间与过期标志
-dotnet run --project windows-app/AIClockBridge.Tests -c Release -- --desktop-cache
 ```
 
 ## 代码结构

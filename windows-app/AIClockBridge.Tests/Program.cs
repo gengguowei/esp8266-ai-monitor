@@ -697,6 +697,185 @@ try
 }
 finally { Directory.Delete(e2eDir, true); }
 
+// Strong alert (approval vs question) state machine, /hook/* payload ingestion,
+// transcript fallbacks, and AgentHooks installer tests (all offline in temp dirs).
+var hookDir = Directory.CreateTempSubdirectory("aiclock-hooks-test-").FullName;
+try
+{
+    var grokSess = Path.Combine(hookDir, "grok");
+    var codexSess = Path.Combine(hookDir, "codex");
+    var gemDir = Path.Combine(hookDir, "gemini");
+    var svc = new StatusService(grokSess, codexSess, gemDir);
+    var urgentCalls = 0;
+    svc.OnUrgentChange = () => urgentCalls++;
+
+    // 1. Codex hook ingestion: PermissionRequest -> approval, request_user_input -> question, PostToolUse -> clears.
+    var cxPermOut = System.Text.Encoding.UTF8.GetString(svc.IngestHookPayload("codex",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"cx1\",\"tool_name\":\"Bash\"}")));
+    Check(cxPermOut == "{}", "Codex PermissionRequest returns empty JSON");
+    var s1 = svc.Snapshot();
+    Check(s1.Codex.NeedsInput && s1.Codex.Attention == "approval", "Codex PermissionRequest sets approval attention");
+    Check(urgentCalls >= 1, "Urgent callback fires on approval");
+
+    svc.IngestHookPayload("codex",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"cx2\",\"tool_name\":\"request_user_input\"}"));
+    var s2 = svc.Snapshot();
+    Check(s2.Codex.NeedsInput && s2.Codex.Attention == "approval", "Approval beats Question across concurrent Codex sessions");
+
+    svc.IngestHookPayload("codex",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"cx1\",\"tool_name\":\"Bash\"}"));
+    var s3 = svc.Snapshot();
+    Check(s3.Codex.NeedsInput && s3.Codex.Attention == "question", "Clearing approval leaves remaining question active");
+
+    svc.IngestHookPayload("codex",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"cx2\",\"tool_name\":\"request_user_input\"}"));
+    Check(!svc.Snapshot().Codex.NeedsInput && svc.Snapshot().Codex.Attention == null,
+        "Answering request_user_input clears Codex attention");
+
+    // 2. Grok hook ingestion: AskUserQuestion -> question, Notification(permission_prompt) -> approval.
+    svc.IngestHookPayload("grok",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"gk1\",\"tool_name\":\"AskUserQuestion\"}"));
+    Check(svc.Snapshot().Claude.Attention == "question", "Grok AskUserQuestion sets question");
+    svc.IngestHookPayload("grok",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"Notification\",\"session_id\":\"gk1\",\"notification_type\":\"permission_prompt\"}"));
+    Check(svc.Snapshot().Claude.Attention == "approval", "Grok permission_prompt sets approval");
+    svc.IngestHookPayload("grok",
+        System.Text.Encoding.UTF8.GetBytes("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"gk1\",\"tool_name\":\"Bash\"}"));
+    Check(!svc.Snapshot().Claude.NeedsInput, "Grok PostToolUse clears approval");
+
+    // 3. Antigravity hook ingestion: ask_question -> question + {"decision":"allow"},
+    //    BypassSandbox delayed approval (1.2s), RequestFeedback + Stop -> approval + {"decision":"stop"}.
+    var agyPreQ = System.Text.Encoding.UTF8.GetString(svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"ag1\",\"toolCall\":{\"name\":\"ask_question\",\"args\":{}}}")));
+    Check(agyPreQ == "{\"decision\":\"allow\"}", "Antigravity PreToolUse always returns allow");
+    Check(svc.Snapshot().Gemini.NeedsInput && svc.Snapshot().Gemini.Attention == "question",
+        "Antigravity ask_question triggers question immediately");
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PostToolUse\",\"conversationId\":\"ag1\",\"toolCall\":{\"name\":\"ask_question\",\"args\":{}}}"));
+    Check(!svc.Snapshot().Gemini.NeedsInput, "Antigravity PostToolUse clears ask_question");
+
+    // BypassSandbox: fast completion (<1.2s) must NOT trigger approval alert.
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"ag2\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"BypassSandbox\":true}}}"));
+    Check(!svc.Snapshot().Gemini.NeedsInput, "BypassSandbox does not flash immediately before 1.2s");
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PostToolUse\",\"conversationId\":\"ag2\",\"toolCall\":{\"name\":\"run_command\",\"args\":{}}}"));
+    Check(!svc.Snapshot().Gemini.NeedsInput, "Fast BypassSandbox completion cancels delayed approval");
+
+    // BypassSandbox stuck >1.2s -> promotes to approval; Stop clears it.
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"ag2\",\"toolCall\":{\"name\":\"run_command\",\"args\":{\"BypassSandbox\":true}}}"));
+    Thread.Sleep(1350);
+    Check(svc.Snapshot().Gemini.NeedsInput && svc.Snapshot().Gemini.Attention == "approval",
+        "Stuck BypassSandbox promotes to approval after 1.2s");
+    var agyStopOut = System.Text.Encoding.UTF8.GetString(svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"Stop\",\"conversationId\":\"ag2\",\"terminationReason\":\"USER_CANCELED\"}")));
+    Check(agyStopOut == "{\"decision\":\"stop\"}", "Antigravity Stop returns decision=stop");
+    Check(!svc.Snapshot().Gemini.NeedsInput, "Stop clears BypassSandbox approval");
+
+    // RequestFeedback + Stop(NO_TOOL_CALL) -> approval; PreInvocation clears.
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"ag3\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"ArtifactMetadata\":{\"RequestFeedback\":true}}}}"));
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PostToolUse\",\"conversationId\":\"ag3\",\"toolCall\":{\"name\":\"write_file\",\"args\":{}}}"));
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"Stop\",\"conversationId\":\"ag3\",\"terminationReason\":\"NO_TOOL_CALL\"}"));
+    Check(svc.Snapshot().Gemini.NeedsInput && svc.Snapshot().Gemini.Attention == "approval",
+        "RequestFeedback plan ending on NO_TOOL_CALL triggers approval");
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"ag3\"}"));
+    Check(!svc.Snapshot().Gemini.NeedsInput, "PreInvocation clears feedback approval");
+
+    // Verify JSON serialization carries attention field for all 3 slots.
+    svc.IngestHookPayload("gemini",
+        System.Text.Encoding.UTF8.GetBytes("{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"ag4\",\"toolCall\":{\"name\":\"ask_question\",\"args\":{}}}"));
+    using (var json = JsonDocument.Parse(svc.Snapshot().ToJson()))
+    {
+        var gem = json.RootElement.GetProperty("gemini");
+        Check(gem.GetProperty("needs_input").GetBoolean() && gem.GetProperty("attention").GetString() == "question",
+            "StatusSnapshot JSON serializes gemini attention=question");
+    }
+
+    // 4. Transcript .jsonl fallbacks (no hooks needed).
+    var trBrain = Path.Combine(hookDir, "tr-gem", "brain", "conv-1");
+    var trCodex = Path.Combine(hookDir, "tr-codex");
+    var trCodexDay = Path.Combine(trCodex, $"{DateTime.Today.Year:D4}", $"{DateTime.Today.Month:D2}", $"{DateTime.Today.Day:D2}");
+    var trGrok = Path.Combine(hookDir, "tr-grok");
+    Directory.CreateDirectory(trBrain);
+    Directory.CreateDirectory(trCodexDay);
+    Directory.CreateDirectory(trGrok);
+
+    var nowIso = DateTimeOffset.UtcNow.ToString("o");
+    File.WriteAllText(Path.Combine(trBrain, "transcript.jsonl"),
+        JsonSerializer.Serialize(new { type = "PLANNER_RESPONSE", created_at = nowIso, tool_calls = new[] { new { name = "ask_question", args = new { } } } }) + "\n");
+    File.WriteAllText(Path.Combine(trCodexDay, "rollout.jsonl"),
+        JsonSerializer.Serialize(new { timestamp = nowIso, payload = new { type = "function_call", name = "request_user_input", call_id = "call_q1" } }) + "\n");
+    File.WriteAllText(Path.Combine(trGrok, "sess.jsonl"),
+        JsonSerializer.Serialize(new { type = "assistant", sessionId = "gk_tr1", timestamp = nowIso, message = new { stop_reason = "tool_use", content = new[] { new { type = "tool_use", name = "AskUserQuestion" } } } }) + "\n");
+
+    var trSvc = new StatusService(trGrok, trCodex, Path.Combine(hookDir, "tr-gem"));
+    var trSnap = trSvc.Snapshot();
+    Check(trSnap.Gemini.Attention == "question", "Antigravity transcript fallback detects pending ask_question");
+    Check(trSnap.Codex.Attention == "question", "Codex transcript fallback detects pending request_user_input");
+    Check(trSnap.Claude.Attention == "question", "Grok transcript fallback detects pending AskUserQuestion");
+
+    // 5. AgentHooks.InstallAll + idempotency + .cmd execution under PowerShell & cmd.exe.
+    var fakeProfile = Path.Combine(hookDir, "profile");
+    var fakeAppData = Path.Combine(hookDir, "app data with spaces");
+    Directory.CreateDirectory(Path.Combine(fakeProfile, ".codex"));
+    Directory.CreateDirectory(Path.Combine(fakeProfile, ".gemini", "config"));
+    File.WriteAllText(Path.Combine(fakeProfile, ".codex", "config.toml"), "model = \"gpt-5.5\"\n[features]\nfoo = true\n");
+    File.WriteAllText(Path.Combine(fakeProfile, ".gemini", "config", "hooks.json"), "{\"other-plugin\":{\"Stop\":[{\"type\":\"command\",\"command\":\"echo ok\"}]}}");
+
+    var report = AgentHooks.InstallAll(fakeProfile, fakeAppData, port: 59998);
+    Check(File.Exists(report.ScriptPath), "aiclock-hook.cmd written");
+    Check(AgentHooks.IsAllInstalled(fakeProfile, fakeAppData), "IsAllInstalled returns true after InstallAll");
+    Check(File.ReadAllText(report.CodexConfigPath).Contains("hooks = true"), "Codex config.toml enables hooks feature");
+    var agyJson = File.ReadAllText(report.AntigravityHooksPath);
+    Check(agyJson.Contains("other-plugin") && agyJson.Contains(AgentHooks.AntigravityBundleName),
+        "Antigravity hooks.json preserves sibling plugins");
+
+    // Idempotency check
+    var report2 = AgentHooks.InstallAll(fakeProfile, fakeAppData, port: 59998);
+    Check(AgentHooks.IsAllInstalled(fakeProfile, fakeAppData), "InstallAll is idempotent");
+
+    // Real execution of generated aiclock-hook.cmd via cmd.exe and powershell.exe
+    string RunHookProc(string exe, string procArgs, string stdin)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(exe, procArgs)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        p.StandardInput.Write(stdin);
+        p.StandardInput.Close();
+        var stdout = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit(5000);
+        Check(p.ExitCode == 0, $"{exe} {procArgs} exited 0 (got {p.ExitCode})");
+        return stdout;
+    }
+
+    var cxCmdOut = RunHookProc("powershell.exe",
+        $"-NoProfile -Command \"cmd.exe /d /c call '{report.ScriptPath}' codex\"",
+        "{\"hook_event_name\":\"PermissionRequest\"}");
+    Check(cxCmdOut == "", $"Codex hook wrapper emits empty stdout when bridge is offline (got '{cxCmdOut}')");
+
+    var agyPreCmdOut = RunHookProc("cmd.exe",
+        $"/c \"{report.ScriptPath}\" gemini PreToolUse",
+        "{\"hookEventName\":\"PreToolUse\"}");
+    Check(agyPreCmdOut == "{\"decision\":\"allow\"}", $"Antigravity PreToolUse fallback emits allow (got '{agyPreCmdOut}')");
+
+    var agyStopCmdOut = RunHookProc("cmd.exe",
+        $"/c \"{report.ScriptPath}\" gemini Stop",
+        "{\"hookEventName\":\"Stop\"}");
+    Check(agyStopCmdOut == "{\"decision\":\"stop\"}", $"Antigravity Stop fallback emits stop (got '{agyStopCmdOut}')");
+}
+finally { Directory.Delete(hookDir, true); }
+
 if (!args.Contains("--claude-only")) await BilibiliTests.Run(Check, args);
 Console.WriteLine($"PASS: {checks} checks");
 if (args.Contains("--claude-status"))

@@ -21,13 +21,13 @@
   <img src="docs/images/hero.jpg" width="640" alt="AI Mac 小屏幕">
 </p>
 
-一块 240×240 的复古小电视，放在桌上实时显示 **Claude Code / Codex CLI 在干什么、额度还剩多少**。不需要任何 API key：数据来自本机已有的 CLI 登录凭据和会话日志，由配套桥接程序通过 USB（Windows 优先）或局域网提供给设备。
+一块 240×240 的复古小电视，放在桌上实时显示 **Grok Build / Codex CLI / Antigravity (Gemini) 在干什么、额度还剩多少**。不需要任何 API key：数据来自本机已有的 CLI/IDE 登录凭据、Hooks 事件和会话日志，由配套桥接程序通过 USB（Windows 优先）或局域网提供给设备。
 
 ## 功能
 
 | | |
 |---|---|
-| <img src="docs/images/feature1.jpg" width="360" alt="AI 工作状态"> | **AI 工作状态与额度**<br>桌宠动起来 = AI 正在干活。方形进度环 + 大字显示 5 小时 / 周额度的真实用量；额度用满自动换成重置倒计时，等你审批时整圈边框红闪提醒。 |
+| <img src="docs/images/feature1.jpg" width="360" alt="AI 工作状态"> | **AI 工作状态与额度**<br>桌宠动起来 = AI 正在干活。方形进度环 + 大字显示 5 小时 / 周（或月）额度的真实用量；额度用满自动换成重置倒计时。需要你审批或回答问题时强行切到对应助手并临时拉满背光：**审批**为 14px 红黄双色快闪 + `ACT NOW / APPROVE!`，**提问**为青蓝双色快闪 + `ASKING YOU / QUESTION?`，处理完自动恢复原状态与亮度。 |
 | <img src="docs/images/feature3.jpg" width="360" alt="桌宠可换"> | **可换桌宠**<br>内置 [petdex.dev](https://petdex.dev) 画廊 3300+ 开源桌宠，也可上传任意 GIF，设备板上直接解码，无需重烧固件。 |
 
 ## 快速上手
@@ -66,7 +66,7 @@
 ## 常见问题
 
 - **屏幕边框红色闪烁**：设备连不上桥接程序——确认电脑端程序在运行，并检查 USB 数据线；使用 WiFi 回退时确认设备和电脑在同一局域网。
-- **额度一直显示 `-`**：本机没有登录过 Claude Code / Codex CLI，桥接程序读不到凭据。
+- **额度一直显示 `-`**：本机没有登录过 Grok Build / Codex CLI / Antigravity，桥接程序读不到凭据。
 - **想换桌宠**：右键托盘图标 → 「更换桌宠动画…」，挑一个点上传就行。
 
 ## 开发

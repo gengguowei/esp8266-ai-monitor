@@ -6,6 +6,12 @@ Windows 桥接的版本线**独立于固件**。固件版本见 `firmware/includ
 版本号写在 `AIClockBridge/AIClockBridge.csproj` 的 `<Version>`，
 `build-release.ps1` 读它来命名 `dist\AIClockBridge-<版本>-Windows-x64\`。
 
+## 0.5.25
+
+- **审批/提问强提示分级与颜色区分（配套固件 0.4.27）**：区分「权限审批（`approval`：红黄 14px 双层加粗快闪 + `ACT NOW / APPROVE!`）」与「询问用户（`question`：青蓝 14px 双层加粗快闪 + `ASKING YOU / QUESTION?`）」，保留中央桌宠与左上角应用标识，强提示期间临时拉满 100% 背光，镜像窗口同步快闪。
+- **最高优先级抢占与自动恢复**：任意助手进入审批或提问状态时强制抢占股票、UP主及固定页面，按「审批 > 提问」优先级提醒（同级多助手 3 秒轮换）；处理完成后自动恢复原亮度、原固定页面或立即继续播放恢复干活的桌宠动画。
+- **三端毫秒级接入与日志兜底**：新增 `/hook/codex`、`/hook/grok`、`/hook/gemini`（仅限本机回环调用）与托盘一键「启用审批/提问强提示同步（Codex / Grok / Antigravity）」，USB 串口与 WiFi `/api/status` 实时插队推送，并补充三家会话 `.jsonl` 日志与 `FileSystemWatcher` 兜底识别。
+
 ## 0.5.24
 
 - **三家额度并发刷新与异常防死锁**：Grok / Codex / Gemini 改为并行拉取，任何环节异常均由 `try / finally` 保护，不再因单次异常导致额度刷新永久卡死；token 刷新阶段的传输异常也接入 `ResilientHttpClient` 代理自愈。

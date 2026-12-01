@@ -190,11 +190,11 @@ pio device monitor -b 115200
   - **绿→黄→红缓慢循环** = 正在工作
   - **红色闪烁**（最高优先级，覆盖其他状态）= 桥接服务连不上或数据过期（超过
     2 个轮询周期没更新），需要马上看一眼
-- **整圈边框红色闪烁 = 需要你确认操作**：Claude / Codex 弹出权限/审批选择时（Claude
-  的 `Notification`、Codex 的 `PermissionRequest` hook），设备整圈边框红色闪烁提醒你去
-  确认；AUTO 模式还会自动切到那个待审批的角色。你在 CLI 里
-  做出选择后（下一个工具调用/回合事件到达）自动停止闪烁，5 分钟无响应也会自动超时清除。
-  Mac 弹窗镜像同步显示红色边框闪烁。
+- **整圈边框双色强提示 = 需要你审批或回答问题**：Grok / Codex / Antigravity 弹出权限审批（`attention: "approval"`）或向用户提问（`attention: "question"`）时，设备**强制抢占当前所有页面**（包括股票、UP主或手动固定页面）切到对应助手、临时拉满 100% 背光，并保留中央桌宠与左上角应用标识：
+  - **审批（`approval`）**：14px 红黄双层加粗边框 180ms 高频交替闪烁 + 底部 `ACT NOW / APPROVE!`；
+  - **提问（`question`）**：14px 青蓝双层加粗边框 180ms 高频交替闪烁 + 底部 `ASKING YOU / QUESTION?`；
+  - 审批优先级高于提问，同级别多助手待处理时每 3 秒轮换。用户在终端/IDE 完成选择或回答后，立即熄灭闪烁并恢复原亮度、原固定页面或继续播放干活动画（5 分钟无响应自动超时清除）。
+  - 桌面镜像弹窗同步显示红黄 / 青蓝强提示。
 
 ## 4. 自定义桌宠形象
 
@@ -215,13 +215,14 @@ pio device monitor -b 115200
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/info` | 设备状态 JSON：ip/ssid/bridge/显示模式/当前显示/自定义精灵标记 |
-| POST | `/api/display` | `mode=auto\|claude\|codex\|stock\|up` 切换屏幕显示（stock=股票页，up=UP主页）|
+| POST | `/api/display` | `mode=auto\|claude\|codex\|gemini\|stock\|up` 切换屏幕显示（stock=股票页，up=UP主页）|
 | POST | `/api/bridge` | `host=ip:port` 设置桥接地址 |
 | POST | `/api/brightness` | `level=0-100` 设置并持久化用户亮度 |
 | POST | `/api/screen` | `on=0\|1` 临时关闭/恢复背光，不修改或持久化用户亮度 |
-| POST | `/sprite/claude`、`/sprite/codex` | multipart 上传 GIF 并板上解码替换 |
-| POST | `/sprite/claude/reset`、`/sprite/codex/reset` | 删除自定义动画，恢复内置形象 |
-| GET | `/sprite/claude/raw`、`/sprite/codex/raw` | 当前生效动画的原始帧流 `[1B帧数][RGB565大端帧...]`（镜像窗口用）|
+| POST | `/api/status` | 桥接在 WiFi 模式下即时推送 `/status` JSON（缩短强提示延迟） |
+| POST | `/sprite/claude`、`/sprite/codex`、`/sprite/gemini` | multipart 上传 GIF 并板上解码替换 |
+| POST | `/sprite/claude/reset`、`/sprite/codex/reset`、`/sprite/gemini/reset` | 删除自定义动画，恢复内置形象 |
+| GET | `/sprite/claude/raw`、`/sprite/codex/raw`、`/sprite/gemini/raw` | 当前生效动画的原始帧流 `[1B帧数][RGB565大端帧...]`（镜像窗口用）|
 
 `/api/info` 里的 `sprite_rev` 在每次上传/重置动画后自增，镜像端据此决定是否重新拉帧。
 `screen_on` 表示临时背光开关；Windows 桥接还会在 `/status` 中持续下发该字段，使设备
@@ -319,10 +320,7 @@ HTTP 替代链路：`/up` 返回修订号/UID/页码/240×240 尺寸，`/up/scre
 
 ## 已知限制 / TODO
 
-- 参考项目里的“黄色闪烁-需要处理”“红色闪烁-需要批准”这类更细的状态，目前本地日志
-  拿不到可靠信号，没有实现，只做了 working/idle-离线/桥接离线 三档。
-- Mac 端 app 无鉴权，HTTP `/status` 监听 `0.0.0.0:8765`，仅建议在可信局域网使用；
-  设备的 HTTP API 同样无鉴权。
+- Mac 端 app 无鉴权，HTTP `/status` 监听 `0.0.0.0:8765`，仅建议在可信局域网使用（`/event` 与 `/hook/*` 仅允许本机回环调用）；设备的 HTTP API 同样无鉴权。
 - Claude 用量接口有较严格的服务端限流（429），app 已做 60s 节流 + 429 后 5 分钟退避 +
   沿用旧值，偶尔菜单里额度会显示为几分钟前的数据。
 - 未做开机自启 LaunchAgent，需要的话可以再加（见第 1 节）。

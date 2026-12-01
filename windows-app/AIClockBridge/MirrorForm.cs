@@ -22,7 +22,7 @@ sealed class MirrorControl : Control
     public int FrameIdx;
     public int SpriteW = 120, SpriteH = 120;
     public double RingPct;
-    public bool NeedsInput; // shown app waiting on approval -> red border flash
+    public string Attention; // null | "approval" | "question"
     public bool FlashOn;
     public string Line1 = "5h -";
     public string Line2 = "Weekly -";
@@ -81,11 +81,13 @@ sealed class MirrorControl : Control
             return;
         }
 
+        var isAlert = !string.IsNullOrEmpty(Attention);
         // square quota ring: margin 4, thickness 10, clockwise from top-left
         const float m = 4, t = 10;
         const float side = 240 - 2 * m;
-        using (var ring = new SolidBrush(DeviceOK ? Green : Color.FromArgb(90, 90, 90)))
+        if (!isAlert)
         {
+            using var ring = new SolidBrush(DeviceOK ? Green : Color.FromArgb(90, 90, 90));
             var remaining = side * 4 * (float)(Math.Clamp(RingPct, 0, 100) / 100);
             const float x0 = m, y0 = m, x1 = 240 - m;
             var seg = Math.Min(remaining, side);
@@ -120,12 +122,22 @@ sealed class MirrorControl : Control
             g.DrawString(Corner == "gemini" ? "GEMINI" : "GROK", mark, Brushes.White, 16, 22);
         }
 
-        // quota text
+        // quota or alert prompt text
         using (var font = new Font("Consolas", 13, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var fmt = new StringFormat { Alignment = StringAlignment.Center })
         {
-            g.DrawString(Line1, font, Brushes.White, new RectangleF(0, 188, 240, 18), fmt);
-            g.DrawString(Line2, font, Brushes.White, new RectangleF(0, 206, 240, 18), fmt);
+            if (isAlert)
+            {
+                var isQ = Attention == "question";
+                using var accent = new SolidBrush(isQ ? Color.FromArgb(0, 235, 255) : Color.FromArgb(255, 214, 10));
+                g.DrawString(isQ ? "ASKING YOU" : "ACT NOW", font, Brushes.White, new RectangleF(0, 184, 240, 18), fmt);
+                g.DrawString(isQ ? "QUESTION?" : "APPROVE!", font, accent, new RectangleF(0, 202, 240, 18), fmt);
+            }
+            else
+            {
+                g.DrawString(Line1, font, Brushes.White, new RectangleF(0, 188, 240, 18), fmt);
+                g.DrawString(Line2, font, Brushes.White, new RectangleF(0, 206, 240, 18), fmt);
+            }
         }
 
         if (!DeviceOK)
@@ -136,15 +148,25 @@ sealed class MirrorControl : Control
             g.DrawString("设备离线", font, red, new RectangleF(0, 60, 240, 20), fmt);
         }
 
-        // approval pending: blink the whole border red over everything else
-        if (NeedsInput && FlashOn)
+        // approval/question pending: 14px dual-band counter-alternating strobe
+        if (isAlert)
         {
-            using var red = new SolidBrush(Color.FromArgb(255, 59, 48));
-            g.FillRectangle(red, m, m, side, t);
-            g.FillRectangle(red, m, 240 - m - t, side, t);
-            g.FillRectangle(red, m, m, t, side);
-            g.FillRectangle(red, 240 - m - t, m, t, side);
+            var isQ = Attention == "question";
+            var c1 = isQ ? Color.FromArgb(0, 235, 255) : Color.FromArgb(255, 45, 35);
+            var c2 = isQ ? Color.FromArgb(0, 95, 255) : Color.FromArgb(255, 214, 10);
+            DrawBand(g, 0, 7, FlashOn ? c1 : c2);
+            DrawBand(g, 7, 7, FlashOn ? c2 : c1);
         }
+    }
+
+    static void DrawBand(Graphics g, float inset, float thick, Color color)
+    {
+        var side = 240 - 2 * inset;
+        using var b = new SolidBrush(color);
+        g.FillRectangle(b, inset, inset, side, thick);
+        g.FillRectangle(b, inset, 240 - inset - thick, side, thick);
+        g.FillRectangle(b, inset, inset, thick, side);
+        g.FillRectangle(b, 240 - inset - thick, inset, thick, side);
     }
 
     void DrawStockScene(Graphics g)
@@ -486,6 +508,20 @@ sealed class MirrorForm : Form
         var effective = requested is "claude" or "codex" or "gemini" or "stock" or "up"
             ? requested : info.Effective;
         var showing = requested is "claude" or "codex" or "gemini" ? requested : info.Showing;
+        var snap = _latestSnapshot;
+        if (requested == null && snap != null)
+        {
+            var alertSlot = AlertingSlot(snap);
+            if (alertSlot != null)
+            {
+                effective = alertSlot;
+                showing = alertSlot;
+                _mirror.StockMode = false;
+                _mirror.UpMode = false;
+                SetUpControls(false);
+                _visibleShowing = showing;
+            }
+        }
         _mirror.StockMode = effective == "stock";
         _mirror.UpMode = effective == "up";
         SetUpControls(_mirror.UpMode);
@@ -497,7 +533,6 @@ sealed class MirrorForm : Form
             _mirror.Invalidate();
             return;
         }
-        var snap = _latestSnapshot;
         if (snap == null) return;
         _mirror.Corner = showing == "codex" ? "codex" : showing == "gemini" ? "gemini" : "grok";
         if (showing == "gemini")
@@ -513,7 +548,7 @@ sealed class MirrorForm : Form
                 _mirror.Line1 = "5h " + PctText(snap.Gemini.PrimaryPct);
                 _mirror.Line2 = "Weekly " + PctText(snap.Gemini.WeeklyPct);
             }
-            _mirror.NeedsInput = snap.Gemini.NeedsInput;
+            _mirror.Attention = snap.Gemini.NeedsInput ? (snap.Gemini.Attention ?? "approval") : null;
         }
         else if (_mirror.Corner == "grok")
         {
@@ -537,7 +572,7 @@ sealed class MirrorForm : Form
                 _mirror.Line1 = period + " -";
                 _mirror.Line2 = "";
             }
-            _mirror.NeedsInput = snap.Claude.NeedsInput;
+            _mirror.Attention = snap.Claude.NeedsInput ? (snap.Claude.Attention ?? "approval") : null;
         }
         else
         {
@@ -554,9 +589,20 @@ sealed class MirrorForm : Form
                 _mirror.Line1 = "5h " + PctText(snap.Codex.PrimaryPct);
                 _mirror.Line2 = "Weekly " + PctText(snap.Codex.WeeklyPct);
             }
-            _mirror.NeedsInput = snap.Codex.NeedsInput;
+            _mirror.Attention = snap.Codex.NeedsInput ? (snap.Codex.Attention ?? "approval") : null;
         }
         _mirror.Invalidate();
+    }
+
+    static string AlertingSlot(StatusSnapshot snap)
+    {
+        if (snap.Claude.NeedsInput && snap.Claude.Attention != "question") return "claude";
+        if (snap.Codex.NeedsInput && snap.Codex.Attention != "question") return "codex";
+        if (snap.Gemini.NeedsInput && snap.Gemini.Attention != "question") return "gemini";
+        if (snap.Claude.NeedsInput) return "claude";
+        if (snap.Codex.NeedsInput) return "codex";
+        if (snap.Gemini.NeedsInput) return "gemini";
+        return null;
     }
 
     static string PctText(double? pct) =>
@@ -613,22 +659,15 @@ sealed class MirrorForm : Form
         }
     }
 
-    int _flashCounter;
-
     void AnimTick()
     {
         if (_lastInfo == null || _latestSnapshot == null || _mirror.StockMode || _mirror.UpMode) return;
 
-        // ~400ms red-border flash while an approval is pending (device cadence)
-        if (_mirror.NeedsInput)
+        // fast strobe (~120ms) while an approval or question prompt is active
+        if (!string.IsNullOrEmpty(_mirror.Attention))
         {
-            _flashCounter++;
-            if (_flashCounter >= 3) // 3 * 0.12s ≈ 0.36s
-            {
-                _flashCounter = 0;
-                _mirror.FlashOn = !_mirror.FlashOn;
-                _mirror.Invalidate();
-            }
+            _mirror.FlashOn = !_mirror.FlashOn;
+            _mirror.Invalidate();
         }
         else if (_mirror.FlashOn)
         {

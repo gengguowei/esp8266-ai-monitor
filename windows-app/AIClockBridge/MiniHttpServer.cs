@@ -14,6 +14,7 @@ sealed class MiniHttpServer
     readonly Dictionary<string, Func<byte[]>> _routes;
     readonly Dictionary<string, Func<byte[]>> _binaryRoutes;
     readonly Dictionary<string, Func<byte[], byte[]>> _postRoutes;
+    readonly Func<string, string, bool> _allowPost;
     TcpListener _listener;
 
     /// Called with (path, remoteIP) for every request. The ESP8266 polls
@@ -24,12 +25,14 @@ sealed class MiniHttpServer
     public MiniHttpServer(int port,
                           Dictionary<string, Func<byte[]>> routes,
                           Dictionary<string, Func<byte[]>> binaryRoutes = null,
-                          Dictionary<string, Func<byte[], byte[]>> postRoutes = null)
+                          Dictionary<string, Func<byte[], byte[]>> postRoutes = null,
+                          Func<string, string, bool> allowPost = null)
     {
         _port = port;
         _routes = routes;
         _binaryRoutes = binaryRoutes ?? new();
         _postRoutes = postRoutes ?? new();
+        _allowPost = allowPost;
     }
 
     public void Start()
@@ -144,9 +147,18 @@ sealed class MiniHttpServer
         string statusLine, contentType;
         if (method == "POST" && _postRoutes.TryGetValue(clean, out var postHandler))
         {
-            body = postHandler(requestBody);
-            statusLine = "200 OK";
-            contentType = "application/json";
+            if (_allowPost != null && !_allowPost(clean, ip))
+            {
+                body = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"forbidden\"}");
+                statusLine = "403 Forbidden";
+                contentType = "application/json";
+            }
+            else
+            {
+                body = postHandler(requestBody);
+                statusLine = "200 OK";
+                contentType = "application/json";
+            }
         }
         else if (method == "GET" && _routes.TryGetValue(clean, out var provider))
         {
