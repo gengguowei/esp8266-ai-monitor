@@ -651,11 +651,11 @@ void drawTinyBoldText(const String &s, int cx, int y, uint16_t color) {
   }
 }
 
-void drawQuotaText(float hourPct, float weekPct, bool force, const char *singleLabel = "Wk") {
+void drawQuotaText(float hourPct, float weekPct, bool force, const char *singleLabel = "Wk", bool forceSingle = false) {
   // Codex dropped the 5h window (2026-07): the bridge then sends
   // primary_pct=null, so collapse to a single centered column.
   // Grok has one credit window too; singleLabel is "Wk" or "Mo".
-  bool single = hourPct < 0 && weekPct >= 0;
+  bool single = forceSingle || (hourPct < 0 && weekPct >= 0);
   static int8_t lastSingle = -1;
   static const char *lastLabel = "Wk";
   if (single && singleLabel != lastLabel) {
@@ -890,7 +890,7 @@ void drawActiveApp() {
   if (currentApp == APP_CLAUDE) {
     drawSquareRing(claudeRingPct(), currentStatusColor());
     if (showingCd == CD_NONE) drawClaudeSprite(claudeFrame);
-    drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, true, grokQuotaLabel());
+    drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, true, grokQuotaLabel(), claudeStatus.fiveHourPct < 0);
   } else if (currentApp == APP_GEMINI) {
     drawSquareRing(geminiRingPct(), currentStatusColor());
     if (showingCd == CD_NONE) drawGeminiSprite(geminiFrame);
@@ -914,7 +914,7 @@ void refreshActiveApp() {
   }
   if (currentApp == APP_CLAUDE) {
     drawSquareRing(claudeRingPct(), currentStatusColor());
-    drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, false, grokQuotaLabel());
+    drawQuotaText(claudeStatus.fiveHourPct, claudeStatus.sevenDayPct, false, grokQuotaLabel(), claudeStatus.fiveHourPct < 0);
   } else if (currentApp == APP_GEMINI) {
     drawSquareRing(geminiRingPct(), currentStatusColor());
     drawQuotaText(geminiStatus.primaryPct, geminiStatus.weeklyPct, false);

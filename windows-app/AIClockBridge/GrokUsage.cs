@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -16,6 +17,8 @@ static class GrokUsage
     public const string MissingMessage = "未找到 Grok 登录（~/.grok/auth.json），请运行 grok login";
     public const string ExpiredMessage = "Grok 登录已过期，请运行 grok login";
 
+    static readonly ConcurrentDictionary<string, string> _tokenEndpoints = new(StringComparer.OrdinalIgnoreCase);
+
     public sealed class Credential
     {
         public string AccessToken;
@@ -29,6 +32,7 @@ static class GrokUsage
         public bool NeedsRefresh;
         public string Error;
         public bool AuthenticationError;
+        public bool TransportError;
     }
 
     public static Credential ReadAuth(string path, DateTimeOffset now)
@@ -45,36 +49,47 @@ static class GrokUsage
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("auth.json 不是对象");
+            Credential bestRefreshable = null;
+            Credential firstExpired = null;
             foreach (var entry in doc.RootElement.EnumerateObject())
             {
                 if (entry.Value.ValueKind != JsonValueKind.Object) continue;
                 var token = Str(entry.Value, "key");
                 if (string.IsNullOrEmpty(token)) continue;
-                result.EntryName = entry.Name;
-                result.AccessToken = token;
-                result.UserId = Str(entry.Value, "user_id") ?? "";
-                result.RefreshToken = Str(entry.Value, "refresh_token");
-                result.ClientId = Str(entry.Value, "oidc_client_id");
-                result.Issuer = Str(entry.Value, "oidc_issuer");
-                result.PrincipalType = Str(entry.Value, "principal_type");
-                result.PrincipalId = Str(entry.Value, "principal_id");
+                var cand = new Credential
+                {
+                    EntryName = entry.Name,
+                    AccessToken = token,
+                    UserId = Str(entry.Value, "user_id") ?? "",
+                    RefreshToken = Str(entry.Value, "refresh_token"),
+                    ClientId = Str(entry.Value, "oidc_client_id"),
+                    Issuer = Str(entry.Value, "oidc_issuer"),
+                    PrincipalType = Str(entry.Value, "principal_type"),
+                    PrincipalId = Str(entry.Value, "principal_id"),
+                };
                 var expires = When(entry.Value, "expires_at");
-                var expired = expires.HasValue && expires.Value <= now;
-                if (expired && CanRefresh(result))
+                var actuallyExpired = expires.HasValue && expires.Value <= now;
+                var shouldRefresh = expires.HasValue && expires.Value <= now.AddSeconds(90);
+                if (shouldRefresh && CanRefresh(cand))
                 {
                     // The access token lasts about six hours. The refresh token
                     // is what `grok` itself exchanges; a browser login is only
                     // required when that exchange is rejected.
-                    result.NeedsRefresh = true;
-                    return result;
+                    cand.NeedsRefresh = true;
+                    bestRefreshable ??= cand;
+                    continue;
                 }
-                if (expired)
+                if (actuallyExpired)
                 {
-                    result.Error = ExpiredMessage;
-                    result.AuthenticationError = true;
+                    cand.Error = ExpiredMessage;
+                    cand.AuthenticationError = true;
+                    firstExpired ??= cand;
+                    continue;
                 }
-                return result;
+                return cand;
             }
+            if (bestRefreshable != null) return bestRefreshable;
+            if (firstExpired != null) return firstExpired;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                    or JsonException or InvalidDataException)
@@ -105,20 +120,25 @@ static class GrokUsage
             result.AuthenticationError = true;
             return result;
         }
-        var endpoint = current.Issuer.TrimEnd('/') + "/oauth2/token";
-        try
+        var issuerKey = current.Issuer.TrimEnd('/');
+        if (!_tokenEndpoints.TryGetValue(issuerKey, out var endpoint))
         {
-            using var discovery = await http.GetAsync(current.Issuer.TrimEnd('/') + "/.well-known/openid-configuration");
-            if (discovery.IsSuccessStatusCode)
+            endpoint = issuerKey + "/oauth2/token";
+            try
             {
-                using var meta = JsonDocument.Parse(await discovery.Content.ReadAsStringAsync());
-                var advertised = Str(meta.RootElement, "token_endpoint");
-                if (!string.IsNullOrEmpty(advertised)) endpoint = advertised;
+                using var discovery = await http.GetAsync(issuerKey + "/.well-known/openid-configuration");
+                if (discovery.IsSuccessStatusCode)
+                {
+                    using var meta = JsonDocument.Parse(await discovery.Content.ReadAsStringAsync());
+                    var advertised = Str(meta.RootElement, "token_endpoint");
+                    if (!string.IsNullOrEmpty(advertised)) endpoint = advertised;
+                }
             }
-        }
-        catch
-        {
-            // The well-known document is an optimization. The token URL above is the one auth.x.ai publishes.
+            catch
+            {
+                // The well-known document is an optimization. The token URL above is the one auth.x.ai publishes.
+            }
+            _tokenEndpoints[issuerKey] = endpoint;
         }
 
         var form = new Dictionary<string, string>
@@ -141,6 +161,7 @@ static class GrokUsage
         catch (Exception ex)
         {
             result.Error = "Grok 登录刷新失败：" + ex.Message;
+            result.TransportError = true;
             return result;
         }
         if (code < 200 || code >= 300)
@@ -158,32 +179,45 @@ static class GrokUsage
             return result;
         }
 
-        using var tokens = JsonDocument.Parse(body);
-        var access = Str(tokens.RootElement, "access_token");
-        if (string.IsNullOrEmpty(access))
+        JsonDocument tokens;
+        try { tokens = JsonDocument.Parse(body); }
+        catch (JsonException)
         {
-            result.Error = ExpiredMessage;
-            result.AuthenticationError = true;
+            result.Error = "Grok 登录刷新响应不是 JSON";
             return result;
         }
-        var refresh = Str(tokens.RootElement, "refresh_token") ?? current.RefreshToken;
-        var expiresIn = 3600;
-        if (tokens.RootElement.TryGetProperty("expires_in", out var seconds)
-            && seconds.ValueKind == JsonValueKind.Number
-            && seconds.TryGetInt32(out var parsed) && parsed > 0)
-            expiresIn = parsed;
-        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn);
-        WriteTokens(path, current.EntryName, access, refresh, expiresAt);
+        using (tokens)
+        {
+            var access = Str(tokens.RootElement, "access_token");
+            if (string.IsNullOrEmpty(access))
+            {
+                result.Error = ExpiredMessage;
+                result.AuthenticationError = true;
+                return result;
+            }
+            var refresh = Str(tokens.RootElement, "refresh_token") ?? current.RefreshToken;
+            var expiresIn = 3600;
+            if (tokens.RootElement.TryGetProperty("expires_in", out var seconds)
+                && seconds.ValueKind == JsonValueKind.Number
+                && seconds.TryGetInt32(out var parsed) && parsed > 0)
+                expiresIn = parsed;
+            var expiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn);
+            try { WriteTokens(path, current.EntryName, access, refresh, expiresAt); }
+            catch (Exception ex)
+            {
+                Log.Write($"[usage] grok: 无法写回 auth.json（{ex.Message}），本次继续使用新令牌");
+            }
 
-        result.AccessToken = access;
-        result.UserId = current.UserId;
-        result.RefreshToken = refresh;
-        result.ClientId = current.ClientId;
-        result.Issuer = current.Issuer;
-        result.PrincipalType = current.PrincipalType;
-        result.PrincipalId = current.PrincipalId;
-        result.EntryName = current.EntryName;
-        return result;
+            result.AccessToken = access;
+            result.UserId = current.UserId;
+            result.RefreshToken = refresh;
+            result.ClientId = current.ClientId;
+            result.Issuer = current.Issuer;
+            result.PrincipalType = current.PrincipalType;
+            result.PrincipalId = current.PrincipalId;
+            result.EntryName = current.EntryName;
+            return result;
+        }
     }
 
     public static void WriteTokens(string path, string entryName, string accessToken, string refreshToken, DateTimeOffset expiresAt)
@@ -227,12 +261,17 @@ static class GrokUsage
                 return usage;
             }
 
+            var usedMonthlyLimitFallback = false;
             var pct = Num(config, "creditUsagePercent") ?? Num(config, "credit_usage_percent");
             if (pct == null)
             {
                 var limit = Cent(config, "monthlyLimit") ?? Cent(config, "monthly_limit");
                 var used = Cent(config, "used");
-                if (limit is > 0 && used != null) pct = 100.0 * used.Value / limit.Value;
+                if (limit is > 0 && used != null)
+                {
+                    pct = 100.0 * used.Value / limit.Value;
+                    usedMonthlyLimitFallback = true;
+                }
             }
             if (pct == null)
             {
@@ -245,23 +284,25 @@ static class GrokUsage
             var end = periodObj == null ? null : Str(periodObj.Value, "end");
             end ??= Str(config, "billingPeriodEnd") ?? Str(config, "billing_period_end");
             var monthly = periodType != null
-                && periodType.Contains("MONTH", StringComparison.OrdinalIgnoreCase);
+                ? periodType.Contains("MONTH", StringComparison.OrdinalIgnoreCase)
+                : usedMonthlyLimitFallback;
+            var resetAt = ParseIso(end);
 
             usage.Period = monthly ? "month" : "week";
             usage.WeeklyPct = Math.Clamp(pct.Value, 0, 100);
-            usage.WeeklyResetMin = MinutesUntil(end, now);
+            usage.WeeklyResetAt = resetAt;
+            usage.WeeklyResetMin = ProviderUsage.RemainingMinutes(resetAt, now);
             usage.FetchedAt = now.UtcDateTime;
             return usage;
         }
     }
 
-    static int? MinutesUntil(string iso, DateTimeOffset now)
+    static DateTimeOffset? ParseIso(string iso)
     {
         if (string.IsNullOrEmpty(iso)) return null;
-        if (!DateTimeOffset.TryParse(iso, null, System.Globalization.DateTimeStyles.RoundtripKind, out var end))
-            return null;
-        var min = (int)Math.Ceiling((end - now).TotalMinutes);
-        return Math.Max(0, min);
+        if (DateTimeOffset.TryParse(iso, null, System.Globalization.DateTimeStyles.RoundtripKind, out var t))
+            return t;
+        return null;
     }
 
     static JsonElement? Obj(JsonElement obj, string key)

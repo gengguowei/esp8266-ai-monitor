@@ -361,30 +361,39 @@ sealed class StatusService
             // fresh quota show through instantly even while the log scan is cached
             if (Usage != null)
             {
+                var nowOffset = DateTimeOffset.FromUnixTimeMilliseconds((long)(now * 1000));
                 var cu = Usage.Claude;
-                snap.Claude.FiveHourPct = cu.DesktopStale ? null : cu.PrimaryPct;
-                snap.Claude.FiveHourResetMin = cu.PrimaryResetMin;
-                snap.Claude.SevenDayPct = cu.DesktopStale ? null : cu.WeeklyPct;
-                snap.Claude.SevenDayResetMin = cu.WeeklyResetMin;
+                snap.Claude.FiveHourPct = cu.PrimaryPct;
+                snap.Claude.FiveHourResetMin = cu.RemainingPrimaryMinutes(nowOffset);
+                snap.Claude.SevenDayPct = cu.WeeklyPct;
+                snap.Claude.SevenDayResetMin = cu.RemainingWeeklyMinutes(nowOffset);
                 if (!string.IsNullOrEmpty(cu.Period)) snap.Claude.Period = cu.Period;
                 var xu = Usage.Codex;
-                if (xu.PrimaryPct.HasValue)
+                if (UsageFetcher.HasNumbers(xu))
                 {
                     snap.Codex.PrimaryPct = xu.PrimaryPct;
-                    snap.Codex.PrimaryResetMin = xu.PrimaryResetMin;
-                }
-                if (xu.WeeklyPct.HasValue)
-                {
+                    snap.Codex.PrimaryResetMin = xu.RemainingPrimaryMinutes(nowOffset);
+                    snap.Codex.PrimaryWindowMin = xu.PrimaryPct.HasValue ? 300 : null;
                     snap.Codex.WeeklyPct = xu.WeeklyPct;
-                    snap.Codex.WeeklyResetMin = xu.WeeklyResetMin;
+                    snap.Codex.WeeklyResetMin = xu.RemainingWeeklyMinutes(nowOffset);
+                    snap.Codex.WeeklyWindowMin = xu.WeeklyPct.HasValue ? 7 * 1440 : null;
+                }
+                else if (xu.AuthenticationError)
+                {
+                    snap.Codex.PrimaryPct = null;
+                    snap.Codex.PrimaryResetMin = null;
+                    snap.Codex.PrimaryWindowMin = null;
+                    snap.Codex.WeeklyPct = null;
+                    snap.Codex.WeeklyResetMin = null;
+                    snap.Codex.WeeklyWindowMin = null;
                 }
                 var gu = Usage.Gemini;
                 if (gu != null)
                 {
-                    snap.Gemini.PrimaryPct = gu.DesktopStale ? null : gu.PrimaryPct;
-                    snap.Gemini.PrimaryResetMin = gu.PrimaryResetMin;
-                    snap.Gemini.WeeklyPct = gu.DesktopStale ? null : gu.WeeklyPct;
-                    snap.Gemini.WeeklyResetMin = gu.WeeklyResetMin;
+                    snap.Gemini.PrimaryPct = gu.PrimaryPct;
+                    snap.Gemini.PrimaryResetMin = gu.RemainingPrimaryMinutes(nowOffset);
+                    snap.Gemini.WeeklyPct = gu.WeeklyPct;
+                    snap.Gemini.WeeklyResetMin = gu.RemainingWeeklyMinutes(nowOffset);
                 }
             }
             snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);

@@ -22,8 +22,8 @@ var monthly = GrokUsage.Parse(
     + end + "\"}}", now);
 Check(monthly.Period == "month" && monthly.WeeklyPct == 10, "monthly period is labeled month");
 var legacy = GrokUsage.Parse("{\"config\":{\"monthlyLimit\":{\"val\":2000},\"used\":{\"val\":500}}}", now);
-Check(legacy.WeeklyPct == 25 && legacy.Period == "week" && legacy.WeeklyResetMin == null,
-    "legacy used/limit derives a percent");
+Check(legacy.WeeklyPct == 25 && legacy.Period == "month" && legacy.WeeklyResetMin == null,
+    "legacy used/limit derives a monthly percent");
 Check(GrokUsage.Parse("not-json", now).WeeklyPct == null, "non-json billing body has no percent");
 Check(GrokUsage.Parse("{\"config\":{}}", now).Error != null, "missing percent is an error");
 var zero = GrokUsage.Parse("{\"config\":{\"creditUsagePercent\":0,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\"}}}", now);
@@ -42,11 +42,34 @@ var geminiModels = GeminiUsage.ParseModels(
     + "]}", now);
 Check(geminiModels.PrimaryPct == 50 && geminiModels.WeeklyPct == null, "gemini model buckets ignore other families");
 Check(GeminiUsage.ParseSummary("{\"groups\":[]}", now).Error != null, "summary without a gemini group is an error");
+var proSummary = GeminiUsage.ParseSummary(
+    "{\"groups\":["
+    + "{\"displayName\":\"Gemini Models\",\"buckets\":["
+    + "{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.859,\"resetTime\":\"" + now.AddHours(2).ToString("o") + "\"},"
+    + "{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.96,\"resetTime\":\"" + end + "\"}]},"
+    + "{\"displayName\":\"Gemini 4 Argon\",\"buckets\":["
+    + "{\"bucketId\":\"gemini-argon-wtu-weekly\",\"remainingFraction\":1,\"resetTime\":\"" + end + "\"}]}"
+    + "]}", now);
+Check(proSummary.PrimaryPct > 14 && proSummary.PrimaryPct < 14.2
+      && proSummary.WeeklyPct > 3.9 && proSummary.WeeklyPct < 4.1,
+    "pro summary keeps Gemini Models and ignores the argon pool");
+var caseSummary = GeminiUsage.ParseSummary(
+    "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":["
+    + "{\"bucketId\":\"GEMINI-5H\",\"remainingFraction\":0.5,\"resetTime\":\"" + now.AddHours(1).ToString("o") + "\"},"
+    + "{\"bucketId\":\"GEMINI-WEEKLY\",\"remainingFraction\":0.75,\"resetTime\":\"" + end + "\"}"
+    + "]}]}", now);
+Check(caseSummary.PrimaryPct == 50 && caseSummary.WeeklyPct == 25,
+    "summary bucketId match is case-insensitive");
+var noResetModel = GeminiUsage.ParseModels(
+    "{\"buckets\":[{\"modelId\":\"gemini-3-flash\",\"remainingFraction\":0.4}]}", now);
+Check(noResetModel.PrimaryPct > 59.9 && noResetModel.PrimaryPct < 60.1 && noResetModel.PrimaryResetMin == null,
+    "model bucket without resetTime still reports percentage");
 var authDir = Directory.CreateTempSubdirectory("aiclock-grok-auth-").FullName;
 try
 {
     var authPath = Path.Combine(authDir, "auth.json");
     var past = now.AddHours(-1).ToString("o");
+    var future = now.AddHours(2).ToString("o");
     File.WriteAllText(authPath, "{\"https://auth.x.ai::client\":{\"key\":\"access\",\"refresh_token\":\"refresh\",\"oidc_client_id\":\"client\",\"oidc_issuer\":\"https://auth.x.ai\",\"expires_at\":\"" + past + "\"}}");
     var refreshable = GrokUsage.ReadAuth(authPath, now);
     Check(refreshable.Error == null && refreshable.NeedsRefresh && refreshable.ClientId == "client",
@@ -54,13 +77,24 @@ try
     File.WriteAllText(authPath, "{\"https://auth.x.ai::client\":{\"key\":\"access\",\"expires_at\":\"" + past + "\"}}");
     Check(GrokUsage.ReadAuth(authPath, now).Error == GrokUsage.ExpiredMessage,
         "expired access token without a refresh token asks for login");
+    File.WriteAllText(authPath, "{\"https://auth.x.ai::client\":{\"key\":\"access\",\"refresh_token\":\"refresh\",\"oidc_client_id\":\"client\",\"oidc_issuer\":\"https://auth.x.ai\",\"expires_at\":\"" + now.AddSeconds(30).ToString("o") + "\"}}");
+    Check(GrokUsage.ReadAuth(authPath, now).NeedsRefresh,
+        "token expiring within 90s is proactively refreshed");
+    File.WriteAllText(authPath,
+        "{\"expired\":{\"key\":\"old\",\"expires_at\":\"" + past + "\"},"
+        + "\"valid\":{\"key\":\"good\",\"expires_at\":\"" + future + "\"}}");
+    var picked = GrokUsage.ReadAuth(authPath, now);
+    Check(picked.Error == null && picked.AccessToken == "good",
+        "multi-entry auth.json prefers valid entry over expired one");
 }
 finally { Directory.Delete(authDir, true); }
-var stale = new ProviderUsage
+var cachedReading = new ProviderUsage
 {
-    PrimaryPct = 50, WeeklyPct = 25, DesktopCache = true, FetchedAt = now.AddMinutes(-40),
+    PrimaryPct = 50, WeeklyPct = 25, FromCache = true, FetchedAt = now.AddMinutes(-40),
+    WeeklyResetAt = now.AddMinutes(100),
 };
-Check(stale.DesktopStale, "a desktop-flagged reading older than the window is stale");
+Check(cachedReading.RemainingWeeklyMinutes(now.AddMinutes(30)) == 70,
+    "live countdown decreases as time advances");
 
 // No user log/config/network access: use absent test paths and skip auto-refresh.
 var absent = Path.Combine(Path.GetTempPath(), "aiclock-test-" + Guid.NewGuid());
@@ -120,22 +154,81 @@ finally { Directory.Delete(transcriptDir, true); }
 // Bypass constructor to avoid loading real persisted settings in this unit test.
 var fetcher = (UsageFetcher)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UsageFetcher));
 void Set(string field, object value) => typeof(UsageFetcher).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(fetcher, value);
-Set("_lock", new object()); Set("_claude", stale); Set("_codex", new ProviderUsage());
+Set("_lock", new object()); Set("_claude", cachedReading); Set("_codex", new ProviderUsage()); Set("_gemini", new ProviderUsage());
 service.Usage = fetcher;
 using var status = JsonDocument.Parse(service.Snapshot().ToJson());
-Check(status.RootElement.GetProperty("grok").GetProperty("five_hour_pct").ValueKind == JsonValueKind.Null,
-    "expired desktop percentage withheld from firmware");
+Check(status.RootElement.GetProperty("grok").GetProperty("five_hour_pct").GetDouble() == 50,
+    "cached percentage remains available for firmware");
 Set("_claude", zero);
 Check(service.Snapshot().Claude.SevenDayPct == 0 && service.Snapshot().Claude.FiveHourPct == null
       && service.Snapshot().Claude.Period == "week", "fresh zero credit percent forwarded to firmware");
 
-// Poll cadences must stay split: the Desktop cache is a local file and is read
-// every minute, while network fetches keep the slower interval they had when
-// the timer itself ran at 120s. Collapsing these back into one constant would
-// silently double the Codex / Claude-OAuth request rate.
+// Codex live weekly-only must overwrite any stale 5h reading from session logs;
+// Codex authentication error must clear old quota.
+var codexDir = Path.Combine(Path.GetTempPath(), "aiclock-codex-" + Guid.NewGuid().ToString("N"));
+var dayDir = Path.Combine(codexDir, $"{DateTime.Today.Year:D4}", $"{DateTime.Today.Month:D2}", $"{DateTime.Today.Day:D2}");
+Directory.CreateDirectory(dayDir);
+try
+{
+    var tokenCountLine = JsonSerializer.Serialize(new
+    {
+        timestamp = DateTimeOffset.UtcNow.ToString("o"),
+        payload = new
+        {
+            type = "token_count",
+            rate_limits = new
+            {
+                primary = new { used_percent = 33.0, window_minutes = 300, resets_at = DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeSeconds() },
+                secondary = new { used_percent = 12.0, window_minutes = 10080, resets_at = DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds() },
+            }
+        }
+    });
+    File.WriteAllText(Path.Combine(dayDir, "session.jsonl"), tokenCountLine + "\n");
+    var codexSvc = new StatusService(absent, codexDir, absent) { Usage = fetcher };
+    Set("_codex", new ProviderUsage { WeeklyPct = 44, WeeklyResetAt = DateTimeOffset.UtcNow.AddDays(3), FetchedAt = DateTime.UtcNow });
+    var codexSnap = codexSvc.Snapshot();
+    Check(codexSnap.Codex.PrimaryPct == null && codexSnap.Codex.WeeklyPct == 44,
+        "live weekly-only codex replaces stale log 5h window");
+    Set("_codex", new ProviderUsage { Error = "expired", AuthenticationError = true });
+    var codexAuthSnap = codexSvc.Snapshot();
+    Check(codexAuthSnap.Codex.PrimaryPct == null && codexAuthSnap.Codex.WeeklyPct == null,
+        "codex auth error clears stale session-log quota");
+}
+finally { Directory.Delete(codexDir, true); }
+
+// Codex parsing & Merge behavior.
+var codexParsed = UsageFetcher.ParseCodex(
+    "{\"rate_limit\":{\"primary_window\":{\"used_percent\":18,\"limit_window_seconds\":604800,\"reset_at\":"
+    + (DateTimeOffset.UtcNow.AddDays(2).ToUnixTimeSeconds()) + "},\"secondary_window\":null}}", now);
+Check(codexParsed.PrimaryPct == null && codexParsed.WeeklyPct == 18 && codexParsed.WeeklyResetAt.HasValue,
+    "codex weekly-only response maps to WeeklyPct with ResetAt");
+var codexEmpty = UsageFetcher.ParseCodex("{\"rate_limit\":{}}", now);
+Check(codexEmpty.Error != null && !codexEmpty.FetchedAt.HasValue,
+    "empty codex rate_limit returns error without FetchedAt");
+var mergedTransient = UsageFetcher.Merge(
+    new ProviderUsage { WeeklyPct = 20, WeeklyResetAt = now.AddHours(5), FetchedAt = now },
+    new ProviderUsage { Error = "HTTP 429", RateLimited = true });
+Check(mergedTransient.WeeklyPct == 20 && mergedTransient.FromCache && mergedTransient.WeeklyResetAt == now.AddHours(5),
+    "transient error preserves old numbers, ResetAt, and FromCache");
+var mergedAuth = UsageFetcher.Merge(
+    new ProviderUsage { WeeklyPct = 20, FetchedAt = now },
+    new ProviderUsage { Error = "expired", AuthenticationError = true });
+Check(mergedAuth.WeeklyPct == null && mergedAuth.AuthenticationError,
+    "authentication error clears old numbers");
+
+// Gemini EnsureAccess reuses stored non-expired AccessToken without network.
+var storedGemini = new GeminiUsage.Credential
+{
+    AccessToken = "stored-access",
+    RefreshToken = "refresh-tok",
+    ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30),
+};
+var ensuredGemini = await GeminiUsage.EnsureAccess(new System.Net.Http.HttpClient(), storedGemini);
+Check(ensuredGemini.AccessToken == "stored-access" && !ensuredGemini.RefreshedNetwork,
+    "EnsureAccess reuses non-expired stored access token without network");
+
 TimeSpan Interval(string name) => (TimeSpan)typeof(UsageFetcher)
     .GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-Check(Interval("DesktopPollInterval") == TimeSpan.FromMinutes(1), "desktop cache re-read every minute");
 Check(Interval("NetworkFetchInterval") >= TimeSpan.FromSeconds(120), "auto network cadence not accelerated");
 Check(Interval("MinFetchInterval") <= Interval("NetworkFetchInterval"),
     "manual refresh floor no slower than the auto cadence");
@@ -225,24 +318,19 @@ Check(UsageFetcher.HasNumbers(live) && !UsageFetcher.HasNumbers(apiErr)
 
 // Credential notice: only while the user is actually left without a quota.
 const string authErr = "Grok 登录已过期，请运行 grok login";
-var freshCache = new ProviderUsage { PrimaryPct = 50, WeeklyPct = 50, DesktopCache = true, FetchedAt = now };
-var staleCache = new ProviderUsage { PrimaryPct = 50, DesktopCache = true, FetchedAt = now.AddHours(-2) };
+var cachedQuota = new ProviderUsage { PrimaryPct = 50, WeeklyPct = 50, FromCache = true, FetchedAt = now };
 var bareError = new ProviderUsage { Error = authErr };
-Check(!UsageFetcher.ClaudeAuthNoticeDue(null, apiErr, now, null), "no auth error, no notice");
-Check(!UsageFetcher.ClaudeAuthNoticeDue(authErr, freshCache, now, null),
-    "a fresh cached reading still covers the quota, so a dead login is not nagged");
-Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, null),
-    "dead login plus stale cache notifies");
-Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, bareError, now, null),
+Check(!UsageFetcher.AuthNoticeDue(null, apiErr, now, null), "no auth error, no notice");
+Check(!UsageFetcher.AuthNoticeDue(authErr, cachedQuota, now, null),
+    "a cached reading still covers the quota, so a dead login is not nagged");
+Check(UsageFetcher.AuthNoticeDue(authErr, bareError, now, null),
     "dead login with no cached percentage notifies");
-Check(!UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, now.AddHours(-23)),
+Check(!UsageFetcher.AuthNoticeDue(authErr, bareError, now, now.AddHours(-23)),
     "notice is not repeated within a day");
-Check(UsageFetcher.ClaudeAuthNoticeDue(authErr, staleCache, now, now.AddHours(-24)),
+Check(UsageFetcher.AuthNoticeDue(authErr, bareError, now, now.AddHours(-24)),
     "a persisting failure is re-announced daily");
 TimeSpan Span(string name) => (TimeSpan)typeof(UsageFetcher)
     .GetField(name, BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-Check(Span("ApiTrustWindow") > Span("NetworkFetchInterval"),
-    "the trust window outlasts one network cadence, or the cache would clobber live data");
 
 // Network gates are per provider. A shared pair let a chatgpt.com 429 - whose
 // Retry-After can be hours - strand the Claude OAuth fetch on the Desktop cache
@@ -308,6 +396,307 @@ snapForDay.Ts = new DateTimeOffset(2026, 10, 9, 2, 0, 0, TimeSpan.Zero).ToUnixTi
 using (var tradingJson = JsonDocument.Parse(snapForDay.ToJson()))
     Check(tradingJson.RootElement.GetProperty("cn_trading_day").GetBoolean(), "/status reports a trading day");
 
+// End-to-end HTTP flow tests via MockHttpHandler (offline, temp auth files only).
+var e2eDir = Directory.CreateTempSubdirectory("aiclock-e2e-").FullName;
+try
+{
+    var okFuture = DateTimeOffset.UtcNow.AddHours(2).ToString("o");
+    var periodEnd = DateTimeOffset.UtcNow.AddDays(3).ToString("o");
+    static System.Net.Http.HttpResponseMessage JsonResp(System.Net.HttpStatusCode code, string json, int? retryAfterSec = null)
+    {
+        var r = new System.Net.Http.HttpResponseMessage(code)
+        {
+            Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+        };
+        if (retryAfterSec.HasValue)
+            r.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(retryAfterSec.Value));
+        return r;
+    }
+
+    // 1. Grok E2E: 401 -> OIDC discovery + refresh -> write auth.json -> retry 200;
+    //    second refresh for same issuer skips discovery.
+    var grokAuthPath = Path.Combine(e2eDir, "grok-auth.json");
+    File.WriteAllText(grokAuthPath,
+        "{\"entry\":{\"key\":\"old-tok\",\"refresh_token\":\"grok-ref\",\"oidc_client_id\":\"cid\",\"oidc_issuer\":\"https://grok-e2e.test\",\"expires_at\":\""
+        + okFuture + "\"}}");
+    var grokCalls = new List<string>();
+    var grokHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        grokCalls.Add(url);
+        if (url.EndsWith("/.well-known/openid-configuration"))
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"token_endpoint\":\"https://grok-e2e.test/custom/token\"}");
+        if (url == "https://grok-e2e.test/custom/token")
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"access_token\":\"new-tok\",\"refresh_token\":\"grok-ref-2\",\"expires_in\":3600}");
+        if (url == GrokUsage.BillingUrl)
+        {
+            var bearer = req.Headers.Authorization?.Parameter;
+            return bearer == "new-tok"
+                ? JsonResp(System.Net.HttpStatusCode.OK, "{\"config\":{\"creditUsagePercent\":37.5,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"end\":\"" + periodEnd + "\"}}}")
+                : JsonResp(System.Net.HttpStatusCode.Unauthorized, "{\"error\":\"expired\"}");
+        }
+        throw new InvalidOperationException("Unexpected Grok URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(grokHandler))
+    {
+        var res = await UsageFetcher.FetchGrok(http, grokAuthPath);
+        Check(res.Error == null && res.WeeklyPct == 37.5, "Grok E2E 401 refreshes token and succeeds on retry");
+        Check(File.ReadAllText(grokAuthPath).Contains("new-tok"), "Grok E2E writes refreshed token back to auth.json");
+        var discoCount1 = grokCalls.Count(u => u.Contains("openid-configuration"));
+        Check(discoCount1 == 1, "Grok E2E queries discovery once");
+        // Force another 401: discovery must now come from cache.
+        File.WriteAllText(grokAuthPath,
+            "{\"entry\":{\"key\":\"stale-tok\",\"refresh_token\":\"grok-ref-2\",\"oidc_client_id\":\"cid\",\"oidc_issuer\":\"https://grok-e2e.test\",\"expires_at\":\""
+            + okFuture + "\"}}");
+        var res2 = await UsageFetcher.FetchGrok(http, grokAuthPath);
+        Check(res2.Error == null && grokCalls.Count(u => u.Contains("openid-configuration")) == 1,
+            "Grok E2E caches OIDC token_endpoint across refreshes");
+    }
+
+    // Grok E2E: 401 -> refresh -> retry returns 429 with Retry-After, and retry transport throw.
+    File.WriteAllText(grokAuthPath,
+        "{\"entry\":{\"key\":\"old-tok\",\"refresh_token\":\"grok-ref\",\"oidc_client_id\":\"cid\",\"oidc_issuer\":\"https://grok-e2e.test\",\"expires_at\":\""
+        + okFuture + "\"}}");
+    var grok429Handler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == "https://grok-e2e.test/custom/token")
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"access_token\":\"new-tok\",\"expires_in\":3600}");
+        if (url == GrokUsage.BillingUrl)
+            return req.Headers.Authorization?.Parameter == "new-tok"
+                ? JsonResp(System.Net.HttpStatusCode.TooManyRequests, "{}", retryAfterSec: 420)
+                : JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        throw new InvalidOperationException("Unexpected URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(grok429Handler))
+    {
+        var res = await UsageFetcher.FetchGrok(http, grokAuthPath);
+        Check(res.RateLimited && res.RetryAfterSeconds == 420, "Grok E2E retry 429 preserves Retry-After");
+    }
+
+    var transportFailCount = 0;
+    var grokThrowHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == "https://grok-e2e.test/custom/token")
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"access_token\":\"new-tok\",\"expires_in\":3600}");
+        if (url == GrokUsage.BillingUrl)
+        {
+            if (req.Headers.Authorization?.Parameter == "new-tok")
+                throw new System.Net.Http.HttpRequestException("simulated drop");
+            return JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        }
+        throw new InvalidOperationException("Unexpected URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(grokThrowHandler))
+    {
+        var res = await UsageFetcher.FetchGrok(http, grokAuthPath, _ => transportFailCount++);
+        Check(res.Error != null && transportFailCount == 1,
+            "Grok E2E retry transport failure returns error and reports transport failure");
+    }
+
+    var grokBadJsonHandler = new MockHttpHandler(_ =>
+        new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        { Content = new System.Net.Http.StringContent("<html>bad</html>") });
+    using (var http = new System.Net.Http.HttpClient(grokBadJsonHandler))
+    {
+        var r = await GrokUsage.Refresh(http, new GrokUsage.Credential
+        {
+            RefreshToken = "r", ClientId = "c", Issuer = "https://grok-e2e.test"
+        }, grokAuthPath);
+        Check(r.Error != null && !r.AuthenticationError, "Grok Refresh handles non-JSON 200 without throwing");
+    }
+
+    // 2. Gemini E2E: project cache, 401 on SummaryUrl, 401 on LoadProject, 429 Retry-After, ModelsUrl fallback.
+    GeminiUsage.InvalidateCache();
+    GeminiUsage.Credential ReadStoredGemini(string access = "gem-access-1") => new()
+    {
+        AccessToken = access,
+        RefreshToken = "gem-ref-e2e",
+        ClientId = "test-client-id",
+        ClientSecret = "test-client-secret",
+        ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30),
+    };
+    var resolvedFromStored = GeminiUsage.ResolveOAuthClient(new GeminiUsage.Credential
+    {
+        ClientId = "stored-id",
+        ClientSecret = "stored-sec",
+    });
+    Check(resolvedFromStored.ClientId == "stored-id" && resolvedFromStored.ClientSecret == "stored-sec",
+        "ResolveOAuthClient prefers explicit credential values");
+    var gemLoadCount = 0;
+    var gemHappyHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == GeminiUsage.LoadUrl) { gemLoadCount++; return JsonResp(System.Net.HttpStatusCode.OK, "{\"cloudaicompanionProject\":\"proj-123\"}"); }
+        if (url == GeminiUsage.SummaryUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK,
+                "{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.8,\"resetTime\":\"" + okFuture + "\"}]}]}");
+        throw new InvalidOperationException("Unexpected Gemini URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(gemHappyHandler))
+    {
+        var g1 = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini());
+        var g2 = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini());
+        Check(g1.PrimaryPct > 19.9 && g1.PrimaryPct < 20.1 && g2.PrimaryPct > 19.9, "Gemini E2E happy path parses quota");
+        Check(gemLoadCount == 1, "Gemini E2E caches project across calls for same refresh token");
+    }
+
+    GeminiUsage.InvalidateCache();
+    var gem401SummaryHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        var bearer = req.Headers.Authorization?.Parameter;
+        if (url == GeminiUsage.TokenUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"access_token\":\"gem-fresh\",\"expires_in\":3600}");
+        if (url == GeminiUsage.LoadUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"cloudaicompanionProject\":\"proj-123\"}");
+        if (url == GeminiUsage.SummaryUrl)
+            return bearer == "gem-fresh"
+                ? JsonResp(System.Net.HttpStatusCode.OK, "{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.5,\"resetTime\":\"" + periodEnd + "\"}]}]}")
+                : JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        throw new InvalidOperationException("Unexpected Gemini URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(gem401SummaryHandler))
+    {
+        var g = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini("gem-stale"));
+        Check(g.Error == null && g.WeeklyPct == 50, "Gemini E2E 401 on SummaryUrl refreshes token and succeeds");
+    }
+
+    GeminiUsage.InvalidateCache();
+    var gem401ProjHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        var bearer = req.Headers.Authorization?.Parameter;
+        if (url == GeminiUsage.TokenUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"access_token\":\"gem-fresh-2\",\"expires_in\":3600}");
+        if (url == GeminiUsage.LoadUrl)
+            return bearer == "gem-fresh-2"
+                ? JsonResp(System.Net.HttpStatusCode.OK, "{\"cloudaicompanionProject\":\"proj-ok\"}")
+                : JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        if (url == GeminiUsage.SummaryUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK, "{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.9,\"resetTime\":\"" + okFuture + "\"}]}]}");
+        throw new InvalidOperationException("Unexpected Gemini URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(gem401ProjHandler))
+    {
+        var g = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini("gem-stale"));
+        Check(g.Error == null && g.PrimaryPct > 9.9 && g.PrimaryPct < 10.1,
+            "Gemini E2E 401 on LoadProject refreshes token instead of swallowing");
+    }
+
+    GeminiUsage.InvalidateCache();
+    var gem429Handler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == GeminiUsage.LoadUrl) return JsonResp(System.Net.HttpStatusCode.OK, "{}");
+        if (url == GeminiUsage.SummaryUrl) return JsonResp(System.Net.HttpStatusCode.TooManyRequests, "{}", retryAfterSec: 180);
+        throw new InvalidOperationException("Unexpected URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(gem429Handler))
+    {
+        var g = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini());
+        Check(g.RateLimited && g.RetryAfterSeconds == 180, "Gemini E2E 429 preserves Retry-After");
+    }
+
+    GeminiUsage.InvalidateCache();
+    var gemFallbackErrHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == GeminiUsage.LoadUrl) return JsonResp(System.Net.HttpStatusCode.OK, "{}");
+        if (url == GeminiUsage.SummaryUrl) return JsonResp(System.Net.HttpStatusCode.OK, "{\"groups\":[]}");
+        if (url == GeminiUsage.ModelsUrl) return JsonResp(System.Net.HttpStatusCode.InternalServerError, "{}");
+        throw new InvalidOperationException("Unexpected URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(gemFallbackErrHandler))
+    {
+        var g = await UsageFetcher.FetchGemini(http, () => ReadStoredGemini());
+        Check(g.Error != null && g.Error.Contains("HTTP 500"), "Gemini E2E preserves fallback diagnostic error");
+    }
+    GeminiUsage.InvalidateCache();
+
+    // 3. Codex E2E: 429 Retry-After, 401 refresh + atomic write, concurrent CLI update, rejected refresh_token_reused.
+    var codexAuthPath = Path.Combine(e2eDir, "codex-auth.json");
+    File.WriteAllText(codexAuthPath,
+        "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"cx-old\",\"refresh_token\":\"cx-ref-1\",\"account_id\":\"acc-1\"}}");
+    var codex429Handler = new MockHttpHandler(_ => JsonResp(System.Net.HttpStatusCode.TooManyRequests, "{}", retryAfterSec: 600));
+    using (var http = new System.Net.Http.HttpClient(codex429Handler))
+    {
+        var c = await UsageFetcher.FetchCodex(http, codexAuthPath);
+        Check(c.RateLimited && c.RetryAfterSeconds == 600, "Codex E2E 429 sets RateLimited and RetryAfterSeconds");
+    }
+
+    var resetUnix = DateTimeOffset.UtcNow.AddDays(3).ToUnixTimeSeconds();
+    var codexRefreshHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == CodexUsage.TokenUrl)
+            return JsonResp(System.Net.HttpStatusCode.OK,
+                "{\"access_token\":\"cx-new\",\"refresh_token\":\"cx-ref-2\",\"id_token\":\"cx-id-2\"}");
+        if (url == CodexUsage.UsageUrl)
+        {
+            return req.Headers.Authorization?.Parameter == "cx-new"
+                ? JsonResp(System.Net.HttpStatusCode.OK, "{\"rate_limit\":{\"primary_window\":{\"used_percent\":22,\"limit_window_seconds\":604800,\"reset_at\":" + resetUnix + "}}}")
+                : JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        }
+        throw new InvalidOperationException("Unexpected Codex URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(codexRefreshHandler))
+    {
+        var c = await UsageFetcher.FetchCodex(http, codexAuthPath);
+        Check(c.Error == null && c.WeeklyPct == 22, "Codex E2E 401 refreshes token and returns quota");
+        var saved = File.ReadAllText(codexAuthPath);
+        Check(saved.Contains("cx-new") && saved.Contains("cx-ref-2") && saved.Contains("last_refresh"),
+            "Codex E2E writes rotated access_token, refresh_token, and last_refresh");
+    }
+
+    // Concurrent CLI rotation: disk auth.json changes before Refresh runs -> skips TokenUrl.
+    File.WriteAllText(codexAuthPath,
+        "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"cx-stale\",\"refresh_token\":\"cx-ref-2\",\"account_id\":\"acc-1\"}}");
+    var tokenUrlCalled = false;
+    var codexConcurrentHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == CodexUsage.TokenUrl) { tokenUrlCalled = true; throw new InvalidOperationException("Should not call TokenUrl"); }
+        if (url == CodexUsage.UsageUrl)
+        {
+            if (req.Headers.Authorization?.Parameter == "cx-stale")
+            {
+                // Simulate Codex CLI rotating the file concurrently while our first request was in flight.
+                File.WriteAllText(codexAuthPath,
+                    "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"cx-cli-rotated\",\"refresh_token\":\"cx-ref-3\",\"account_id\":\"acc-1\"}}");
+                return JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+            }
+            if (req.Headers.Authorization?.Parameter == "cx-cli-rotated")
+                return JsonResp(System.Net.HttpStatusCode.OK, "{\"rate_limit\":{\"primary_window\":{\"used_percent\":15,\"limit_window_seconds\":604800,\"reset_at\":" + resetUnix + "}}}");
+        }
+        throw new InvalidOperationException("Unexpected Codex URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(codexConcurrentHandler))
+    {
+        var c = await UsageFetcher.FetchCodex(http, codexAuthPath);
+        Check(c.Error == null && c.WeeklyPct == 15 && !tokenUrlCalled,
+            "Codex E2E detects concurrent auth.json rotation and skips oauth/token");
+    }
+
+    var codexRejectedHandler = new MockHttpHandler(req =>
+    {
+        var url = req.RequestUri!.ToString();
+        if (url == CodexUsage.TokenUrl)
+            return JsonResp(System.Net.HttpStatusCode.Unauthorized, "{\"error\":{\"code\":\"refresh_token_reused\"}}");
+        if (url == CodexUsage.UsageUrl)
+            return JsonResp(System.Net.HttpStatusCode.Unauthorized, "{}");
+        throw new InvalidOperationException("Unexpected URL: " + url);
+    });
+    using (var http = new System.Net.Http.HttpClient(codexRejectedHandler))
+    {
+        var c = await UsageFetcher.FetchCodex(http, codexAuthPath);
+        Check(c.AuthenticationError && c.Error == CodexUsage.ExpiredMessage,
+            "Codex E2E treats refresh_token_reused as AuthenticationError");
+    }
+}
+finally { Directory.Delete(e2eDir, true); }
+
 if (!args.Contains("--claude-only")) await BilibiliTests.Run(Check, args);
 Console.WriteLine($"PASS: {checks} checks");
 if (args.Contains("--claude-status"))
@@ -315,4 +704,14 @@ if (args.Contains("--claude-status"))
     var actualStatus = new StatusService().Snapshot().Claude;
     Console.WriteLine(JsonSerializer.Serialize(new { ClaudeStatus = actualStatus.Status,
         NeedsInput = actualStatus.NeedsInput }));
+}
+
+sealed class MockHttpHandler : System.Net.Http.HttpMessageHandler
+{
+    readonly Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> _responder;
+    public MockHttpHandler(Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> responder)
+        => _responder = responder;
+    protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
+        System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken)
+        => Task.FromResult(_responder(request));
 }

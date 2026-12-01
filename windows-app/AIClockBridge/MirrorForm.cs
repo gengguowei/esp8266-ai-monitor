@@ -527,9 +527,14 @@ sealed class MirrorForm : Form
                 _mirror.Line1 = "5h " + PctText(snap.Claude.FiveHourPct);
                 _mirror.Line2 = period + " " + PctText(snap.Claude.SevenDayPct);
             }
+            else if (snap.Claude.SevenDayPct.HasValue || snap.Claude.FiveHourPct.HasValue)
+            {
+                _mirror.Line1 = period + " " + PctText(snap.Claude.FiveHourPct ?? snap.Claude.SevenDayPct);
+                _mirror.Line2 = "";
+            }
             else
             {
-                _mirror.Line1 = period + " " + PctText(pct);
+                _mirror.Line1 = period + " -";
                 _mirror.Line2 = "";
             }
             _mirror.NeedsInput = snap.Claude.NeedsInput;
@@ -633,8 +638,9 @@ sealed class MirrorForm : Form
 
         if (_mirror.Frames.Count == 0) return;
         var snap = _latestSnapshot;
-        var working = _visibleShowing == "codex"
-            ? snap.Codex.Status == "working" : snap.Claude.Status == "working";
+        var working = _visibleShowing == "codex" ? snap.Codex.Status == "working"
+            : _visibleShowing == "gemini" ? snap.Gemini.Status == "working"
+            : snap.Claude.Status == "working";
         if (working)
         {
             _mirror.FrameIdx = (_mirror.FrameIdx + 1) % _mirror.Frames.Count;

@@ -6,6 +6,15 @@ Windows 桥接的版本线**独立于固件**。固件版本见 `firmware/includ
 版本号写在 `AIClockBridge/AIClockBridge.csproj` 的 `<Version>`，
 `build-release.ps1` 读它来命名 `dist\AIClockBridge-<版本>-Windows-x64\`。
 
+## 0.5.24
+
+- **三家额度并发刷新与异常防死锁**：Grok / Codex / Gemini 改为并行拉取，任何环节异常均由 `try / finally` 保护，不再因单次异常导致额度刷新永久卡死；token 刷新阶段的传输异常也接入 `ResilientHttpClient` 代理自愈。
+- **Codex 补齐自动续票与 429 退避**：401/403 时使用 `refresh_token` 向 `auth.openai.com/oauth/token` 自动换票并原子写回 `~/.codex/auth.json`（先检查磁盘是否已被 Codex CLI 并发轮换，避免单次刷新令牌冲突）；补齐 429 `Retry-After` 退避与 `AuthenticationError` 标记，实时接口数据完整覆盖日志兜底，不再与旧日志 5h 混拼。
+- **Gemini 修复 Pro 池混淆与 401 恢复**：只认 `gemini-5h` / `gemini-weekly`（忽略 Argon 池）；优先复用 Credential Manager 未过期令牌，按账号缓存 `project` 减少请求次数，401/403 时自动清缓存强制续票重试，读取 429 `Retry-After` 并保留双接口回退诊断信息。
+- **Grok 凭据与周期修复**：多条目 `auth.json` 按有效/可刷新择优并提前 90 秒续票；`monthlyLimit` 兜底正确标记为月周期；401 重试补齐异常处理与 429 `Retry-After`。
+- **倒计时、托盘与镜像对齐**：缓存期间下发给设备与托盘的重置倒计时按绝对时间戳实时递减；清理已废弃的 Claude Desktop 遗留逻辑；托盘统一显示三家的「实时 / 缓存」时间与凭据失效提醒；修复镜像页 Grok 无额度显示 `Weekly 0%` 与 Gemini 动画状态判断。
+- **离线回归测试扩展**：新增基于 `MockHttpHandler` 的 Grok / Gemini / Codex 端到端 HTTP 流程测试（454 项检查全部通过）。
+
 ## 0.5.23
 
 - 增加 Gemini 页。额度读 Antigravity 登录，空闲时和 Grok、Codex 一起轮换。默认桌宠是迈步的圆身子，左上角仍是四角星。需配合固件 0.4.26。

@@ -77,24 +77,36 @@ sealed class TrayAppContext : ApplicationContext
         _usage.OnUpdate = () =>
         {
             RefreshUsageLines();
-            NotifyClaudeAuthIfNeeded();
+            NotifyAuthIfNeeded();
         };
     }
 
-    DateTime? _claudeAuthNoticeAt;
+    DateTime? _grokAuthNoticeAt;
+    DateTime? _codexAuthNoticeAt;
+    DateTime? _geminiAuthNoticeAt;
 
-    /// Balloon for a dead CLI login. The failure used to surface only as text in
+    /// Balloon for a dead CLI/IDE login. The failure used to surface only as text in
     /// the right-click menu, so the quota just went blank on the device for weeks.
-    void NotifyClaudeAuthIfNeeded()
+    void NotifyAuthIfNeeded()
     {
-        var error = _usage.ClaudeAuthError;
-        if (error == null) { _claudeAuthNoticeAt = null; return; }   // episode over
         var now = DateTime.UtcNow;
-        if (!UsageFetcher.ClaudeAuthNoticeDue(error, _usage.Claude, now, _claudeAuthNoticeAt)) return;
-        _claudeAuthNoticeAt = now;
-        Log.Write($"[usage] grok: 凭据失效通知已弹出（{error}）");
-        _trayIcon.ShowBalloonTip(15000, "Grok 额度暂时取不到",
-            $"{error}。\n在终端执行 grok login 重新登录。", ToolTipIcon.Warning);
+        CheckAuthNotice("Grok", _usage.GrokAuthError, _usage.Claude, ref _grokAuthNoticeAt,
+            "在终端执行 grok login 重新登录。", now);
+        CheckAuthNotice("Codex", _usage.CodexAuthError, _usage.Codex, ref _codexAuthNoticeAt,
+            "在终端执行 codex 重新登录。", now);
+        CheckAuthNotice("Gemini", _usage.GeminiAuthError, _usage.Gemini, ref _geminiAuthNoticeAt,
+            "请在 Antigravity 中重新登录。", now);
+    }
+
+    void CheckAuthNotice(string name, string error, ProviderUsage shown, ref DateTime? lastNoticeAt,
+                         string actionHint, DateTime now)
+    {
+        if (error == null) { lastNoticeAt = null; return; }
+        if (!UsageFetcher.AuthNoticeDue(error, shown, now, lastNoticeAt)) return;
+        lastNoticeAt = now;
+        Log.Write($"[usage] {name.ToLowerInvariant()}: 凭据失效通知已弹出（{error}）");
+        _trayIcon.ShowBalloonTip(15000, $"{name} 额度暂时取不到",
+            $"{error}。\n{actionHint}", ToolTipIcon.Warning);
     }
 
     /// User-supplied device logo (bezel + dark screen + smiley + green status
@@ -362,34 +374,33 @@ sealed class TrayAppContext : ApplicationContext
     {
         if (u.Error != null && u.PrimaryPct == null && u.WeeklyPct == null)
             return $"{name}：{u.Error}";
+        var now = DateTimeOffset.UtcNow;
+        var primaryReset = u.RemainingPrimaryMinutes(now);
+        var weeklyReset = u.RemainingWeeklyMinutes(now);
         var parts = new List<string>();
         if (u.PrimaryPct.HasValue)
         {
             var s = $"5h {(int)u.PrimaryPct.Value}%";
-            if (u.PrimaryResetMin.HasValue) s += $"（{FmtMin(u.PrimaryResetMin.Value)}后重置）";
+            if (primaryReset.HasValue) s += $"（{FmtMin(primaryReset.Value)}后重置）";
             parts.Add(s);
         }
         if (u.WeeklyPct.HasValue)
         {
             var s = $"{weeklyLabel} {(int)u.WeeklyPct.Value}%";
-            if (u.WeeklyResetMin.HasValue) s += $"（{FmtMin(u.WeeklyResetMin.Value)}）";
+            if (weeklyReset.HasValue) s += $"（{FmtMin(weeklyReset.Value)}）";
             parts.Add(s);
         }
         if (parts.Count == 0) return $"{name}：额度未知";
         var result = $"{name}　" + string.Join("　", parts);
-        // Claude has two possible sources with visibly different quality (the
-        // cache carries no reset countdown), so say which one produced this.
-        if (u.DesktopCache)
-        {
-            result += $"　（桌面缓存 · {u.FetchedAt?.ToLocalTime():MM-dd HH:mm}"
-                + (u.DesktopStale ? " · 已过期）" : "）");
-            // On a cache reading the error explains why the live source is
-            // unavailable - the whole reason this line is not "凭据实时".
-            return u.Error == null ? result : result + $"　（{u.Error}）";
-        }
-        if (name == "Grok" && u.FetchedAt.HasValue)
-            result += $"　（凭据实时 · {u.FetchedAt?.ToLocalTime():HH:mm}）";
-        return u.Error == null ? result : result + $"　（缓存：{u.Error}）";
+        if (u.Error != null)
+            return u.FetchedAt.HasValue
+                ? result + $"　（缓存 · {u.FetchedAt.Value.ToLocalTime():MM-dd HH:mm} · {u.Error}）"
+                : result + $"　（缓存：{u.Error}）";
+        if (u.FromCache && u.FetchedAt.HasValue)
+            return result + $"　（缓存 · {u.FetchedAt.Value.ToLocalTime():MM-dd HH:mm}）";
+        if (u.FetchedAt.HasValue)
+            return result + $"　（实时 · {u.FetchedAt.Value.ToLocalTime():HH:mm}）";
+        return result;
     }
 
     static string FmtMin(int min)

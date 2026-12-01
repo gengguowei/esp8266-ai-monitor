@@ -31,7 +31,7 @@
        To release: bump this, add a CHANGELOG.md entry, run build-release.ps1.
        The payload folder name follows automatically. -->
   <PropertyGroup>
-    <Version>0.5.23</Version>
+    <Version>0.5.24</Version>
     <Product>AIClockBridge</Product>
     <Company>esp8266-ai</Company>
     <Description>AI Clock Bridge - tray bridge for the SD2 ESP8266 status display</Description>
