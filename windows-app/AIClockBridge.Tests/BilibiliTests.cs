@@ -93,6 +93,7 @@ static class BilibiliTests
         }
         await BackupAndManualTests(check, uid, now, directory);
         await SessionTests(check, uid, now, directory);
+        await LifecycleTests(check);
         byte[] avatar = null;
         var avatarPath = Path.GetFullPath("dist/research/bilibili-39627524/avatar.jpg");
         if (File.Exists(avatarPath)) avatar = File.ReadAllBytes(avatarPath);
@@ -365,6 +366,175 @@ static class BilibiliTests
         }
         using var dynamic = JsonDocument.Parse("""{"items":[{"type":"DYNAMIC_TYPE_AV","modules":{"module_author":{"mid":39627524,"name":"食贫道","face":"https://i2.hdslb.com/test.png","pub_ts":200},"module_dynamic":{"major":{"archive":{"bvid":"BVweb","title":"Web 动态"}}}}},{"type":"DYNAMIC_TYPE_FORWARD","modules":{"module_author":{"mid":39627524,"name":"食贫道","face":"https://i2.hdslb.com/test.png","pub_ts":300},"module_dynamic":{"major":{"archive":{"bvid":"BVforward","title":"转发"}}}}}]}""");
         check(BilibiliData.WebDynamic(dynamic.RootElement, uid).Video.Bvid == "BVweb", "authenticated Web dynamics parse object modules and exclude forwards");
+    }
+
+    static async Task LifecycleTests(Action<bool, string> check)
+    {
+        var created = 0; var parked = 0; var destroyed = 0;
+        var cancelCount = 0;
+        Action scheduledIdle = null;
+        TaskCompletionSource<bool> pendingCreate = null;
+        TaskCompletionSource<bool> pendingExit = null;
+        bool failNextCreate = false;
+
+        BilibiliBrowserLifecycle<string> NewLifecycle()
+        {
+            created = 0; parked = 0; destroyed = 0; cancelCount = 0;
+            scheduledIdle = null; pendingCreate = null; pendingExit = null; failNextCreate = false;
+            return new BilibiliBrowserLifecycle<string>(
+                createAsync: async () =>
+                {
+                    if (failNextCreate) { failNextCreate = false; throw new InvalidOperationException("init boom"); }
+                    var gate = pendingCreate;
+                    if (gate != null) await gate.Task;
+                    created++;
+                    return "browser-" + created;
+                },
+                parkIdle: _ => parked++,
+                destroyAsync: _ =>
+                {
+                    destroyed++;
+                    return pendingExit?.Task ?? Task.CompletedTask;
+                },
+                scheduleIdle: cb => scheduledIdle = cb,
+                cancelIdle: () => { scheduledIdle = null; cancelCount++; });
+        }
+
+        // 1. On-demand background fetch -> immediate park -> idle timeout disposes completely.
+        using (var lc = NewLifecycle())
+        {
+            check(!lc.HasBrowser && created == 0, "browser stays uncreated until first demand");
+            using (lc.AcquireLease())
+            {
+                var b = await lc.EnsureBrowserAsync();
+                check(b == "browser-1" && lc.HasBrowser && parked == 0 && destroyed == 0, "background lease creates browser on demand");
+            }
+            check(parked == 1 && lc.IsIdleScheduled && destroyed == 0 && lc.HasBrowser, "releasing hidden lease parks immediately and schedules idle teardown");
+            scheduledIdle!();
+            check(!lc.HasBrowser && destroyed == 1 && !lc.IsIdleScheduled, "idle timeout disposes hidden browser to zero instances");
+        }
+
+        // 2. New request or window open during grace window cancels teardown and reuses live instance.
+        using (var lc = NewLifecycle())
+        {
+            using (lc.AcquireLease()) await lc.EnsureBrowserAsync();
+            check(lc.IsIdleScheduled && destroyed == 0, "grace timer armed after first hidden fetch");
+            using (lc.AcquireLease())
+            {
+                var reused = await lc.EnsureBrowserAsync();
+                check(reused == "browser-1" && created == 1 && !lc.IsIdleScheduled && cancelCount == 1,
+                    "follow-up lease within grace window cancels teardown and reuses browser");
+            }
+            check(lc.IsIdleScheduled && parked == 2, "grace timer re-arms when follow-up lease completes");
+            lc.SetWindowVisible(true);
+            check(!lc.IsIdleScheduled && lc.HasBrowser && destroyed == 0, "opening login window during grace window cancels teardown");
+            lc.SetWindowVisible(false);
+            check(lc.IsIdleScheduled && parked == 3, "hiding login window parks and schedules idle teardown");
+            scheduledIdle!();
+            check(!lc.HasBrowser && destroyed == 1, "hiding login window eventually disposes browser");
+        }
+
+        // 3. Background fetch completing while window is visible (e.g. CaptureAndFetch -> FetchNow or user opened window mid-fetch) must NOT tear down visible browser.
+        using (var lc = NewLifecycle())
+        {
+            using (lc.AcquireLease())
+            {
+                await lc.EnsureBrowserAsync();
+                lc.SetWindowVisible(true);
+            }
+            check(lc.HasBrowser && parked == 0 && !lc.IsIdleScheduled && destroyed == 0,
+                "finishing background fetch while login window is visible keeps browser alive");
+            lc.SetWindowVisible(false);
+            scheduledIdle!();
+            check(!lc.HasBrowser && destroyed == 1, "subsequent window hide disposes browser cleanly");
+            // Second window open after disposal creates a fresh instance (regression guard for WinForms Shown firing once).
+            lc.SetWindowVisible(true);
+            var second = await lc.EnsureBrowserAsync();
+            check(second == "browser-2" && created == 2 && lc.HasBrowser, "reopening login window after disposal recreates browser");
+        }
+
+        // 4. Closing window while initialization is still in flight lets init finish then schedules teardown.
+        using (var lc = NewLifecycle())
+        {
+            pendingCreate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            lc.SetWindowVisible(true);
+            var initTask = lc.EnsureBrowserAsync();
+            check(lc.IsInitializing && !lc.HasBrowser, "initialization is in flight");
+            lc.SetWindowVisible(false);
+            check(destroyed == 0 && !lc.IsIdleScheduled, "hiding mid-initialization does not prematurely destroy");
+            pendingCreate.SetResult(true);
+            await initTask;
+            check(lc.HasBrowser && parked == 1 && lc.IsIdleScheduled, "completing init after hide immediately parks and schedules idle teardown");
+            scheduledIdle!();
+            check(!lc.HasBrowser && destroyed == 1, "late-finished hidden init is still cleaned up");
+        }
+
+        // 5. Hiding window while CaptureAndFetch holds a lease defers park/teardown until lease ends.
+        using (var lc = NewLifecycle())
+        {
+            lc.SetWindowVisible(true);
+            using (lc.AcquireLease())
+            {
+                await lc.EnsureBrowserAsync();
+                lc.SetWindowVisible(false);
+                check(parked == 0 && !lc.IsIdleScheduled && destroyed == 0, "hiding during active save/fetch lease defers teardown");
+            }
+            check(parked == 1 && lc.IsIdleScheduled && destroyed == 0, "releasing save/fetch lease after hide triggers park and idle timer");
+            scheduledIdle!();
+            check(!lc.HasBrowser && destroyed == 1, "deferred teardown completes after lease release");
+        }
+
+        // 6. Recreating right after disposal waits for previous browser process exit to avoid userDataFolder lock collision.
+        using (var lc = NewLifecycle())
+        {
+            pendingExit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (lc.AcquireLease()) await lc.EnsureBrowserAsync();
+            scheduledIdle!();
+            check(destroyed == 1 && !lc.HasBrowser, "first browser disposed with async process exit still pending");
+            using var lease2 = lc.AcquireLease();
+            var recreateTask = lc.EnsureBrowserAsync();
+            check(!recreateTask.IsCompleted && created == 1, "recreation waits until previous WebView2 process exits");
+            pendingExit.SetResult(true);
+            var recreated = await recreateTask;
+            check(recreated == "browser-2" && created == 2, "recreation proceeds immediately once previous process exits");
+        }
+
+        // 7. Initialization failure clears _initializing so next call self-heals instead of staying permanently wedged.
+        using (var lc = NewLifecycle())
+        {
+            failNextCreate = true;
+            bool threw = false;
+            try { await lc.EnsureBrowserAsync(); } catch (InvalidOperationException) { threw = true; }
+            check(threw && !lc.IsInitializing && !lc.HasBrowser, "failed initialization resets initializing state");
+            using (lc.AcquireLease())
+            {
+                var recovered = await lc.EnsureBrowserAsync();
+                check(recovered == "browser-1" && lc.HasBrowser, "subsequent request recovers after initialization failure");
+            }
+        }
+
+        // 8. BrowserProcessExited crash invalidates broken instance so next request recreates cleanly.
+        using (var lc = NewLifecycle())
+        {
+            lc.SetWindowVisible(true);
+            var b1 = await lc.EnsureBrowserAsync();
+            lc.InvalidateBrowser(b1);
+            check(!lc.HasBrowser && destroyed == 1, "invalidating crashed browser drops broken instance");
+            var b2 = await lc.EnsureBrowserAsync();
+            check(b2 == "browser-2" && created == 2, "next call after crash invalidation recreates a fresh browser");
+        }
+
+        // 9. Host Dispose() while initialization is in flight destroys the newly created instance instead of leaking it.
+        {
+            var lc = NewLifecycle();
+            pendingCreate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var initTask = lc.EnsureBrowserAsync();
+            lc.Dispose();
+            pendingCreate.SetResult(true);
+            bool disposedThrew = false;
+            try { await initTask; } catch (ObjectDisposedException) { disposedThrew = true; }
+            check(disposedThrew && !lc.HasBrowser && destroyed == 1, "host dispose during in-flight init destroys late-created browser");
+        }
     }
 
     sealed class FakeVideoBrowser : IBilibiliVideoBrowser

@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="../AIClockBridge/BilibiliData.cs" Link="BilibiliData.cs" />
     <Compile Include="../AIClockBridge/BilibiliSession.cs" Link="BilibiliSession.cs" />
+    <Compile Include="../AIClockBridge/BilibiliBrowserLifecycle.cs" Link="BilibiliBrowserLifecycle.cs" />
     <Compile Include="../AIClockBridge/BilibiliMonitor.cs" Link="BilibiliMonitor.cs" />
     <Compile Include="../AIClockBridge/BilibiliScreen.cs" Link="BilibiliScreen.cs" />
     <Compile Include="../AIClockBridge/UpScreenFrames.cs" Link="UpScreenFrames.cs" />

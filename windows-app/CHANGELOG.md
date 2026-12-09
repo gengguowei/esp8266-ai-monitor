@@ -6,6 +6,12 @@ Windows 桥接的版本线**独立于固件**。固件版本见 `firmware/includ
 版本号写在 `AIClockBridge/AIClockBridge.csproj` 的 `<Version>`，
 `build-release.ps1` 读它来命名 `dist\AIClockBridge-<版本>-Windows-x64\`。
 
+## 0.5.26
+
+- **修复 B 站 UP 主后台取数浏览器长期常驻内存（约降 500 MB）**：此前隐藏的 `BilibiliBrowserForm` 在每小时一次的后台取数或关闭登录窗口后永不释放 WebView2 内核，导致 8 个 `msedgewebview2.exe` 进程连同完整 B 站投稿页 24 小时常驻后台内存（约 460–550 MB）。现改为**按需创建 + 短延迟空闲销毁**（新增 `BilibiliBrowserLifecycle` 生命周期协调器）：操作结束且登录窗隐藏后立即切回 `about:blank` 停止页面脚本与渲染管线，空闲 8 秒后彻底释放 `WebView2` 并等待底层进程退出（`BrowserProcessExited`），平时常驻 WebView2 进程数归零；磁盘 `bilibili-browser` 登录态保持跨重建免登复用。
+- **修复 WebView2 生命周期并发与重建边界问题**：动态 `WebView2` 改为承载在独立 `_webHost` 面板中避免重建遮挡顶部按钮栏；改为监听 `VisibleChanged` 加载登录页，修复关闭释放后二次打开登录窗因 `Shown` 仅触发一次导致白屏的问题；后台取数、打开/关闭窗口与保存会话按租约统一协调，并在初始化失败或浏览器进程意外退出后自动复位自愈。
+- **回归测试扩展**：新增 9 组共 28 项浏览器生命周期状态机离线检查（共 517 项检查全部通过），并通过真实 WebView2 创建→空闲归零→重建→二次打开冒烟实测。固件仍为 0.4.27。
+
 ## 0.5.25
 
 - **审批/提问强提示分级与颜色区分（配套固件 0.4.27）**：区分「权限审批（`approval`：红黄 14px 双层加粗快闪 + `ACT NOW / APPROVE!`）」与「询问用户（`question`：青蓝 14px 双层加粗快闪 + `ASKING YOU / QUESTION?`）」，保留中央桌宠与左上角应用标识，强提示期间临时拉满 100% 背光，镜像窗口同步快闪。
